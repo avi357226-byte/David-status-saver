@@ -1,11 +1,13 @@
-// StatusOne — שרת Node בלי תלויות חיצוניות.
-// אחסון: קובץ JSON + קבצי תמונות בתיקיית DATA_DIR (שכבת Store ניתנת להחלפה במסד אמיתי).
+// שרת משולב — StatusOne + תור לספר, Node בלי תלויות חיצוניות.
+// שירות אחד ב-Render במקום שניים: StatusOne בשורש (/auth/*, /statuses, /admin/*, /media/video),
+// תור לספר תחת /api/* — בדיוק כמו בשרתים המקוריים, בלי לשנות את האפליקציות.
+// אחסון נפרד לכל אפליקציה בתוך DATA_DIR: status/ (data.json + images + videos), barber/ (data.json).
 'use strict';
 const http = require('http');
+const https = require('https');
 const fs = require('fs');
 const path = require('path');
 const crypto = require('crypto');
-const https = require('https');
 const dns = require('dns').promises;
 const net = require('net');
 
@@ -13,10 +15,11 @@ const PORT = parseInt(process.env.PORT || '8080', 10);
 const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 const SECRET = process.env.TOKEN_SECRET || '';
 const SMS_PROVIDER = (process.env.SMS_PROVIDER || 'dev').toLowerCase(); // dev | twilio | webhook
-const OWNER_PHONE_RAW = process.env.OWNER_PHONE || ''; // מספר בעל האפליקציה — רק בשרת, לא באפליקציה
+const OWNER_PHONE_RAW = process.env.OWNER_PHONE || ''; // מספר בעל האפליקציה (StatusOne) — רק בשרת, לא באפליקציה
 const IS_PROD = process.env.NODE_ENV === 'production';
 const STATUS_TTL_MS = 24 * 60 * 60 * 1000;
-const MAX_BODY = 3 * 1024 * 1024; // JSON, כולל תמונה base64
+const MAX_BODY_STATUS = 3 * 1024 * 1024; // StatusOne: JSON, כולל תמונה base64
+const MAX_BODY_BARBER = 256 * 1024;      // תור לספר
 const MAX_IMAGE_BYTES = 1.5 * 1024 * 1024;
 const MAX_VIDEO_DURATION_MS = 2 * 60 * 1000; // סרטון עד שתי דקות
 const MAX_VIDEO_BYTES = (parseInt(process.env.MAX_VIDEO_MB || '30', 10) || 30) * 1024 * 1024;
@@ -31,16 +34,17 @@ if (IS_PROD && (!SECRET || SECRET.length < 32)) {
 }
 const EFFECTIVE_SECRET = SECRET || 'dev-only-secret-not-for-production-0123456789';
 
-// ---------- Store (ניתן להחלפה ב-Postgres/Firestore) ----------
+// ---------- Store נפרד לכל אפליקציה ----------
 class JsonStore {
-  constructor(dir) {
+  constructor(dir, defaults, subdirs) {
     this.dir = dir;
     this.file = path.join(dir, 'data.json');
-    this.imagesDir = path.join(dir, 'images');
-    this.videosDir = path.join(dir, 'videos');
-    fs.mkdirSync(this.imagesDir, { recursive: true });
-    fs.mkdirSync(this.videosDir, { recursive: true });
-    this.data = { users: [], statuses: [], otps: [], reports: [], blocks: [], views: [], adminBlocks: [], videos: [] };
+    fs.mkdirSync(dir, { recursive: true });
+    for (const sub of subdirs || []) {
+      this[sub + 'Dir'] = path.join(dir, sub);
+      fs.mkdirSync(this[sub + 'Dir'], { recursive: true });
+    }
+    this.data = defaults;
     if (fs.existsSync(this.file)) {
       try { this.data = Object.assign(this.data, JSON.parse(fs.readFileSync(this.file, 'utf8'))); } catch (e) { /* מתחילים נקי */ }
     }
@@ -51,9 +55,13 @@ class JsonStore {
     fs.renameSync(tmp, this.file);
   }
 }
-const store = new JsonStore(DATA_DIR);
+const statusStore = new JsonStore(path.join(DATA_DIR, 'status'),
+  { users: [], statuses: [], otps: [], reports: [], blocks: [], views: [], adminBlocks: [], videos: [] },
+  ['images', 'videos']);
+const barberStore = new JsonStore(path.join(DATA_DIR, 'barber'),
+  { users: [], otps: [], barbers: [] }, []);
 
-// ---------- עזרים ----------
+// ---------- עזרים משותפים ----------
 const now = () => Date.now();
 const uid = () => crypto.randomUUID();
 function normalizePhone(p) {
@@ -63,22 +71,23 @@ function normalizePhone(p) {
   return s;
 }
 function validPhone(p) { return /^\+[1-9]\d{7,14}$/.test(p); }
-const OWNER_PHONE = normalizePhone(OWNER_PHONE_RAW);
-function isOwnerPhone(phone) { return !!OWNER_PHONE && validPhone(OWNER_PHONE) && normalizePhone(phone) === OWNER_PHONE; }
-function isOwnerUser(user) { return !!user && isOwnerPhone(user.phone); }
-function isAdminBlocked(userId) {
-  if (!Array.isArray(store.data.adminBlocks)) store.data.adminBlocks = [];
-  return store.data.adminBlocks.some(b => b.userId === userId);
+function todayIsrael() {
+  // תאריך היום בישראל, כדי שהתור יתאפס בחצות מקומית גם כשהשרת ב-UTC
+  return new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 }
-function hashCode(phone, code) {
-  return crypto.createHmac('sha256', EFFECTIVE_SECRET).update(phone + ':' + code).digest('hex');
+// הפרדת חתימה בין האפליקציות: scope בתוך ה-payload ובתוך גיבוב הקוד,
+// כך שטוקן של אפליקציה אחת לא עובד בשנייה.
+// טוקן ישן של StatusOne (בלי scope, מהשרת הקודם) עדיין מתקבל — אבל רק ב-StatusOne,
+// כדי שהתחברות קיימת לא תישבר. בתור לספר נדרש טוקן חדש עם scope.
+function hashCode(scope, phone, code) {
+  return crypto.createHmac('sha256', EFFECTIVE_SECRET).update(scope + ':' + phone + ':' + code).digest('hex');
 }
-function signToken(user) {
-  const payload = Buffer.from(JSON.stringify({ sub: user.id, phone: user.phone, exp: now() + 30 * 24 * 3600 * 1000 })).toString('base64url');
+function signToken(user, scope) {
+  const payload = Buffer.from(JSON.stringify({ sub: user.id, phone: user.phone, scope, exp: now() + 30 * 24 * 3600 * 1000 })).toString('base64url');
   const sig = crypto.createHmac('sha256', EFFECTIVE_SECRET).update(payload).digest('base64url');
   return payload + '.' + sig;
 }
-function verifyToken(token) {
+function verifyToken(token, scope) {
   if (!token || token.indexOf('.') < 0) return null;
   const [payload, sig] = token.split('.');
   const expected = crypto.createHmac('sha256', EFFECTIVE_SECRET).update(payload).digest('base64url');
@@ -86,11 +95,13 @@ function verifyToken(token) {
   try {
     const obj = JSON.parse(Buffer.from(payload, 'base64url').toString('utf8'));
     if (!obj.sub || obj.exp < now()) return null;
+    if (obj.scope) { if (obj.scope !== scope) return null; }
+    else if (scope !== 'status') return null; // טוקן ישן בלי scope — רק StatusOne
     return obj;
   } catch (e) { return null; }
 }
 
-// הגבלת קצב פשוטה בזיכרון: מפתח -> חלונות זמן
+// הגבלת קצב פשוטה בזיכרון: מפתח (עם קידומת אפליקציה) -> חלונות זמן
 const rate = new Map();
 function rateLimited(key, limit, windowMs) {
   const t = now();
@@ -105,10 +116,10 @@ function sendJson(res, code, obj) {
   res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8', 'Content-Length': Buffer.byteLength(body) });
   res.end(body);
 }
-function readBody(req) {
+function readBody(req, maxBody) {
   return new Promise((resolve, reject) => {
     let size = 0; const chunks = [];
-    req.on('data', c => { size += c.length; if (size > MAX_BODY) { reject(new Error('too_large')); req.destroy(); } else chunks.push(c); });
+    req.on('data', c => { size += c.length; if (size > maxBody) { reject(new Error('too_large')); req.destroy(); } else chunks.push(c); });
     req.on('end', () => {
       if (!chunks.length) return resolve({});
       try { resolve(JSON.parse(Buffer.concat(chunks).toString('utf8'))); } catch (e) { reject(new Error('bad_json')); }
@@ -116,8 +127,15 @@ function readBody(req) {
     req.on('error', reject);
   });
 }
+function cleanText(s, max) { return String(s || '').trim().slice(0, max || 80); }
+function cleanTime(s, fallback) {
+  const m = /^([01]?\d|2[0-3]):([0-5]\d)$/.exec(String(s || '').trim());
+  return m ? String(m[1]).padStart(2, '0') + ':' + m[2] : fallback;
+}
 
-// ---------- שליחת SMS (ספק מתחלף) ----------
+// ---------- שליחת SMS (ספק מתחלף, משותף לשתי האפליקציות) ----------
+// מחזיר { ok, dev }. ב-StatusOne כשל זורק שגיאה כמו במקור; בתור לספר מחזיר ok:false כמו במקור.
+// גוף ה-webhook נשמר כמו בכל שרת מקורי: StatusOne שולח {to, text}, תור לספר {phone, text}.
 function httpsPost(urlStr, headers, body) {
   return new Promise((resolve, reject) => {
     const u = new URL(urlStr);
@@ -128,76 +146,95 @@ function httpsPost(urlStr, headers, body) {
     req.end(body);
   });
 }
-async function sendSms(phone, text) {
+async function sendSms(scope, phone, text) {
+  const fail = (err) => { if (scope === 'status') throw new Error(err); return { ok: false, dev: false }; };
   if (SMS_PROVIDER === 'dev') {
-    console.log('[DEV SMS] אל ' + phone + ': ' + text);
-    return { dev: true };
+    console.log('[DEV SMS][' + scope + '] אל ' + phone + ': ' + text);
+    return { ok: true, dev: true };
   }
   if (SMS_PROVIDER === 'twilio') {
     const sid = process.env.TWILIO_ACCOUNT_SID, tok = process.env.TWILIO_AUTH_TOKEN, from = process.env.TWILIO_FROM;
-    if (!sid || !tok || !from) throw new Error('twilio_not_configured');
+    if (!sid || !tok || !from) return fail('twilio_not_configured');
     const body = new URLSearchParams({ To: phone, From: from, Body: text }).toString();
     const auth = Buffer.from(sid + ':' + tok).toString('base64');
-    const r = await httpsPost('https://api.twilio.com/2010-04-01/Accounts/' + sid + '/Messages.json',
-      { 'Authorization': 'Basic ' + auth, 'Content-Type': 'application/x-www-form-urlencoded' }, body);
-    if (r.status >= 300) throw new Error('sms_failed_' + r.status);
-    return { dev: false };
+    let r;
+    try {
+      r = await httpsPost('https://api.twilio.com/2010-04-01/Accounts/' + sid + '/Messages.json',
+        { 'Authorization': 'Basic ' + auth, 'Content-Type': 'application/x-www-form-urlencoded' }, body);
+    } catch (e) { return fail('sms_failed_network'); }
+    if (r.status >= 300) return fail('sms_failed_' + r.status);
+    return { ok: true, dev: false };
   }
   if (SMS_PROVIDER === 'webhook') {
     const url = process.env.SMS_WEBHOOK_URL;
-    if (!url) throw new Error('webhook_not_configured');
-    const r = await httpsPost(url, { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + (process.env.SMS_WEBHOOK_TOKEN || '') },
-      JSON.stringify({ to: phone, text }));
-    if (r.status >= 300) throw new Error('sms_failed_' + r.status);
-    return { dev: false };
+    if (!url) return fail('webhook_not_configured');
+    const payload = scope === 'status' ? { to: phone, text } : { phone, text };
+    let r;
+    try {
+      r = await httpsPost(url, { 'Content-Type': 'application/json', 'Authorization': 'Bearer ' + (process.env.SMS_WEBHOOK_TOKEN || '') },
+        JSON.stringify(payload));
+    } catch (e) { return fail('sms_failed_network'); }
+    if (r.status >= 300) return fail('sms_failed_' + r.status);
+    return { ok: true, dev: false };
   }
-  throw new Error('unknown_sms_provider');
+  return fail('unknown_sms_provider');
+}
+
+// ============================================================
+// StatusOne (שורש) — מהשרת המקורי v1.7, בלי שינוי התנהגות
+// ============================================================
+const OWNER_PHONE = normalizePhone(OWNER_PHONE_RAW);
+function isOwnerPhone(phone) { return !!OWNER_PHONE && validPhone(OWNER_PHONE) && normalizePhone(phone) === OWNER_PHONE; }
+function isOwnerUser(user) { return !!user && isOwnerPhone(user.phone); }
+function isAdminBlocked(userId) {
+  if (!Array.isArray(statusStore.data.adminBlocks)) statusStore.data.adminBlocks = [];
+  return statusStore.data.adminBlocks.some(b => b.userId === userId);
 }
 
 // ---------- לוגיקת פיד ----------
 function deleteStatusFiles(s) {
   if (!s) return;
-  if (s.imageId) { try { fs.unlinkSync(path.join(store.imagesDir, path.basename(s.imageId))); } catch (e) {} }
-  if (s.videoId) { try { fs.unlinkSync(path.join(store.videosDir, path.basename(s.videoId))); } catch (e) {} }
+  if (s.imageId) { try { fs.unlinkSync(path.join(statusStore.imagesDir, path.basename(s.imageId))); } catch (e) {} }
+  if (s.videoId) { try { fs.unlinkSync(path.join(statusStore.videosDir, path.basename(s.videoId))); } catch (e) {} }
 }
 function pruneExpired() {
   const t = now();
-  const before = store.data.statuses.length;
-  for (const s of store.data.statuses) if (s.expiresAt <= t) deleteStatusFiles(s);
-  store.data.statuses = store.data.statuses.filter(s => s.expiresAt > t);
+  const before = statusStore.data.statuses.length;
+  for (const s of statusStore.data.statuses) if (s.expiresAt <= t) deleteStatusFiles(s);
+  statusStore.data.statuses = statusStore.data.statuses.filter(s => s.expiresAt > t);
   // העלאות וידאו שלא חוברו לסטטוס תוך שעתיים נמחקות, שלא ימלאו את הדיסק
-  if (!Array.isArray(store.data.videos)) store.data.videos = [];
-  const liveVideoIds = new Set(store.data.statuses.map(x => x.videoId).filter(Boolean));
-  const videosBefore = store.data.videos.length;
-  store.data.videos = store.data.videos.filter(v => {
+  if (!Array.isArray(statusStore.data.videos)) statusStore.data.videos = [];
+  const liveVideoIds = new Set(statusStore.data.statuses.map(x => x.videoId).filter(Boolean));
+  const videosBefore = statusStore.data.videos.length;
+  statusStore.data.videos = statusStore.data.videos.filter(v => {
     if (liveVideoIds.has(v.id)) return true;
     if (v.createdAt > t - 2 * 3600 * 1000 && !v.usedByStatusId) return true;
-    try { fs.unlinkSync(path.join(store.videosDir, path.basename(v.id))); } catch (e) {}
+    try { fs.unlinkSync(path.join(statusStore.videosDir, path.basename(v.id))); } catch (e) {}
     return false;
   });
-  if (store.data.videos.length !== videosBefore) store.save();
-  if (!Array.isArray(store.data.views)) store.data.views = [];
-  const liveIds = new Set(store.data.statuses.map(s => s.id));
-  const viewsBefore = store.data.views.length;
-  store.data.views = store.data.views.filter(v => liveIds.has(v.statusId));
-  if (store.data.statuses.length !== before || store.data.views.length !== viewsBefore) store.save();
+  if (statusStore.data.videos.length !== videosBefore) statusStore.save();
+  if (!Array.isArray(statusStore.data.views)) statusStore.data.views = [];
+  const liveIds = new Set(statusStore.data.statuses.map(s => s.id));
+  const viewsBefore = statusStore.data.views.length;
+  statusStore.data.views = statusStore.data.views.filter(v => liveIds.has(v.statusId));
+  if (statusStore.data.statuses.length !== before || statusStore.data.views.length !== viewsBefore) statusStore.save();
 }
 // צפיות לסטטוס, מהאחרונה לראשונה. רק בעל הסטטוס מקבל את הרשימה.
 function viewsFor(statusId) {
-  if (!Array.isArray(store.data.views)) store.data.views = [];
-  return store.data.views
+  if (!Array.isArray(statusStore.data.views)) statusStore.data.views = [];
+  return statusStore.data.views
     .filter(v => v.statusId === statusId)
     .sort((a, b) => b.viewedAt - a.viewedAt)
     .map(v => {
-      const u = store.data.users.find(x => x.id === v.viewerId) || {};
+      const u = statusStore.data.users.find(x => x.id === v.viewerId) || {};
       return { userId: v.viewerId, name: u.name || '', phone: u.phone || '', viewedAt: v.viewedAt };
     });
 }
 function feedFor(userId) {
   pruneExpired();
-  const blocked = new Set(store.data.blocks.filter(b => b.byUserId === userId).map(b => b.blockedUserId));
-  const authorOf = s => store.data.users.find(x => x.id === s.userId) || {};
-  return store.data.statuses
+  const blocked = new Set(statusStore.data.blocks.filter(b => b.byUserId === userId).map(b => b.blockedUserId));
+  const authorOf = s => statusStore.data.users.find(x => x.id === s.userId) || {};
+  return statusStore.data.statuses
     .filter(s => !blocked.has(s.userId) && !isAdminBlocked(s.userId))
     .sort((a, b) => {
       const ao = isOwnerUser(authorOf(a)), bo = isOwnerUser(authorOf(b));
@@ -205,7 +242,7 @@ function feedFor(userId) {
       return b.createdAt - a.createdAt;
     })
     .map(s => {
-      const u = store.data.users.find(x => x.id === s.userId) || {};
+      const u = statusStore.data.users.find(x => x.id === s.userId) || {};
       const mine = s.userId === userId;
       return {
         id: s.id, userId: s.userId, name: u.name || '', phone: u.phone || '',
@@ -466,50 +503,48 @@ function videoError(durationMs, sizeBytes) {
 
 function authUser(req) {
   const h = req.headers['authorization'] || '';
-  const payload = verifyToken(h.replace(/^Bearer\s+/i, ''));
+  const payload = verifyToken(h.replace(/^Bearer\s+/i, ''), 'status');
   if (!payload) return null;
-  return store.data.users.find(u => u.id === payload.sub) || null;
+  return statusStore.data.users.find(u => u.id === payload.sub) || null;
 }
 
-// ---------- שרת ----------
-const server = http.createServer(async (req, res) => {
-  const url = new URL(req.url, 'http://localhost');
+
+async function handleStatus(req, res, url) {
   const p = url.pathname;
   try {
-    if (req.method === 'GET' && p === '/health') return sendJson(res, 200, { ok: true, smsProvider: SMS_PROVIDER, ownerConfigured: !!(OWNER_PHONE && validPhone(OWNER_PHONE)), maxVideoDurationMs: MAX_VIDEO_DURATION_MS, maxVideoBytes: MAX_VIDEO_BYTES });
 
     if (req.method === 'POST' && p === '/auth/request') {
-      const body = await readBody(req);
+      const body = await readBody(req, MAX_BODY_STATUS);
       const name = String(body.name || '').trim().slice(0, 60);
       const phone = normalizePhone(body.phone);
       if (!name) return sendJson(res, 400, { error: 'חסר שם' });
       if (!validPhone(phone)) return sendJson(res, 400, { error: 'מספר טלפון לא תקין' });
-      if (rateLimited('otp:' + phone, 5, 15 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי בקשות קוד, נסה שוב מאוחר יותר' });
+      if (rateLimited('status:' + 'otp:' + phone, 5, 15 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי בקשות קוד, נסה שוב מאוחר יותר' });
       const code = String(crypto.randomInt(100000, 1000000));
-      store.data.otps = store.data.otps.filter(o => o.phone !== phone);
-      store.data.otps.push({ phone, name, codeHash: hashCode(phone, code), expiresAt: now() + 10 * 60 * 1000, attempts: 0 });
-      store.save();
-      const sent = await sendSms(phone, 'קוד האימות שלך ל-StatusOne: ' + code);
+      statusStore.data.otps = statusStore.data.otps.filter(o => o.phone !== phone);
+      statusStore.data.otps.push({ phone, name, codeHash: hashCode('status', phone, code), expiresAt: now() + 10 * 60 * 1000, attempts: 0 });
+      statusStore.save();
+      const sent = await sendSms('status', phone, 'קוד האימות שלך ל-StatusOne: ' + code);
       const out = { ok: true, message: 'נשלח קוד אימות ב-SMS' };
       if (sent.dev && !IS_PROD) out.devCode = code; // רק בפיתוח, לעולם לא בפרודקשן
       return sendJson(res, 200, out);
     }
 
     if (req.method === 'POST' && p === '/auth/verify') {
-      const body = await readBody(req);
+      const body = await readBody(req, MAX_BODY_STATUS);
       const phone = normalizePhone(body.phone);
       const code = String(body.code || '').trim();
-      const otp = store.data.otps.find(o => o.phone === phone);
+      const otp = statusStore.data.otps.find(o => o.phone === phone);
       if (!otp || otp.expiresAt < now()) return sendJson(res, 400, { error: 'הקוד פג תוקף, בקש קוד חדש' });
       otp.attempts++;
-      if (otp.attempts > 5) { store.data.otps = store.data.otps.filter(o => o !== otp); store.save(); return sendJson(res, 429, { error: 'יותר מדי ניסיונות, בקש קוד חדש' }); }
-      if (hashCode(phone, code) !== otp.codeHash) { store.save(); return sendJson(res, 400, { error: 'קוד שגוי' }); }
-      store.data.otps = store.data.otps.filter(o => o !== otp);
-      let user = store.data.users.find(u => u.phone === phone);
-      if (!user) { user = { id: uid(), phone, name: otp.name, createdAt: now() }; store.data.users.push(user); }
+      if (otp.attempts > 5) { statusStore.data.otps = statusStore.data.otps.filter(o => o !== otp); statusStore.save(); return sendJson(res, 429, { error: 'יותר מדי ניסיונות, בקש קוד חדש' }); }
+      if (hashCode('status', phone, code) !== otp.codeHash) { statusStore.save(); return sendJson(res, 400, { error: 'קוד שגוי' }); }
+      statusStore.data.otps = statusStore.data.otps.filter(o => o !== otp);
+      let user = statusStore.data.users.find(u => u.phone === phone);
+      if (!user) { user = { id: uid(), phone, name: otp.name, createdAt: now() }; statusStore.data.users.push(user); }
       else if (otp.name) user.name = otp.name;
-      store.save();
-      return sendJson(res, 200, { ok: true, token: signToken(user), user: { id: user.id, name: user.name, phone: user.phone, isOwner: isOwnerUser(user) } });
+      statusStore.save();
+      return sendJson(res, 200, { ok: true, token: signToken(user, 'status'), user: { id: user.id, name: user.name, phone: user.phone, isOwner: isOwnerUser(user) } });
     }
 
     // מכאן — דורש התחברות
@@ -521,18 +556,18 @@ const server = http.createServer(async (req, res) => {
     if (p.startsWith('/admin/')) {
       if (!isOwnerUser(user)) return sendJson(res, 403, { error: 'רק בעל האפליקציה יכול לגשת לניהול' });
       pruneExpired();
-      if (!Array.isArray(store.data.adminBlocks)) store.data.adminBlocks = [];
+      if (!Array.isArray(statusStore.data.adminBlocks)) statusStore.data.adminBlocks = [];
       if (req.method === 'GET' && p === '/admin/users') {
-        const users = store.data.users.map(u => ({
+        const users = statusStore.data.users.map(u => ({
           id: u.id, name: u.name || '', phone: u.phone || '', createdAt: u.createdAt || 0,
           isOwner: isOwnerUser(u), adminBlocked: isAdminBlocked(u.id),
-          statusCount: store.data.statuses.filter(s => s.userId === u.id).length
+          statusCount: statusStore.data.statuses.filter(s => s.userId === u.id).length
         })).sort((a, b) => (b.isOwner - a.isOwner) || (b.createdAt - a.createdAt));
         return sendJson(res, 200, { ok: true, users });
       }
       if (req.method === 'GET' && p === '/admin/statuses') {
-        const statuses = store.data.statuses.map(s => {
-          const u = store.data.users.find(x => x.id === s.userId) || {};
+        const statuses = statusStore.data.statuses.map(s => {
+          const u = statusStore.data.users.find(x => x.id === s.userId) || {};
           return { id: s.id, userId: s.userId, name: u.name || '', phone: u.phone || '',
             text: s.text || '', imageId: s.imageId || null, videoId: s.videoId || null,
             videoDurationMs: s.videoDurationMs || 0, linkUrl: s.linkUrl || null,
@@ -541,15 +576,15 @@ const server = http.createServer(async (req, res) => {
             createdAt: s.createdAt, expiresAt: s.expiresAt,
             isOwner: isOwnerUser(u), adminBlocked: isAdminBlocked(s.userId),
             viewCount: viewsFor(s.id).length,
-            reportCount: store.data.reports.filter(r => r.statusId === s.id).length };
+            reportCount: statusStore.data.reports.filter(r => r.statusId === s.id).length };
         }).sort((a, b) => (b.isOwner - a.isOwner) || (b.createdAt - a.createdAt));
         return sendJson(res, 200, { ok: true, statuses });
       }
       if (req.method === 'GET' && p === '/admin/reports') {
-        const reports = store.data.reports.map(r => {
-          const s = store.data.statuses.find(x => x.id === r.statusId);
-          const author = s ? (store.data.users.find(x => x.id === s.userId) || {}) : {};
-          const reporter = store.data.users.find(x => x.id === r.byUserId) || {};
+        const reports = statusStore.data.reports.map(r => {
+          const s = statusStore.data.statuses.find(x => x.id === r.statusId);
+          const author = s ? (statusStore.data.users.find(x => x.id === s.userId) || {}) : {};
+          const reporter = statusStore.data.users.find(x => x.id === r.byUserId) || {};
           return { id: r.id, statusId: r.statusId, reason: r.reason || '', createdAt: r.createdAt,
             statusText: s ? (s.text || '') : '(הסטטוס נמחק/פג)', statusExists: !!s,
             authorName: author.name || '', authorPhone: author.phone || '',
@@ -559,42 +594,42 @@ const server = http.createServer(async (req, res) => {
       }
       const adminDel = p.match(/^\/admin\/statuses\/([A-Za-z0-9\-]+)$/);
       if (req.method === 'DELETE' && adminDel) {
-        const s = store.data.statuses.find(x => x.id === adminDel[1]);
+        const s = statusStore.data.statuses.find(x => x.id === adminDel[1]);
         if (!s) return sendJson(res, 404, { error: 'לא נמצא' });
         deleteStatusFiles(s);
-        store.data.statuses = store.data.statuses.filter(x => x.id !== s.id);
-        if (Array.isArray(store.data.views)) store.data.views = store.data.views.filter(v => v.statusId !== s.id);
-        store.data.reports = store.data.reports.filter(r => r.statusId !== s.id);
-        store.save();
+        statusStore.data.statuses = statusStore.data.statuses.filter(x => x.id !== s.id);
+        if (Array.isArray(statusStore.data.views)) statusStore.data.views = statusStore.data.views.filter(v => v.statusId !== s.id);
+        statusStore.data.reports = statusStore.data.reports.filter(r => r.statusId !== s.id);
+        statusStore.save();
         return sendJson(res, 200, { ok: true });
       }
       const adminBlock = p.match(/^\/admin\/users\/([A-Za-z0-9\-]+)\/(block|unblock)$/);
       if (req.method === 'POST' && adminBlock) {
-        const target = store.data.users.find(x => x.id === adminBlock[1]);
+        const target = statusStore.data.users.find(x => x.id === adminBlock[1]);
         if (!target) return sendJson(res, 404, { error: 'משתמש לא נמצא' });
         if (isOwnerUser(target)) return sendJson(res, 400, { error: 'אי אפשר לחסום את בעל האפליקציה' });
         if (adminBlock[2] === 'block') {
-          if (!isAdminBlocked(target.id)) store.data.adminBlocks.push({ userId: target.id, byUserId: user.id, createdAt: now() });
+          if (!isAdminBlocked(target.id)) statusStore.data.adminBlocks.push({ userId: target.id, byUserId: user.id, createdAt: now() });
         } else {
-          store.data.adminBlocks = store.data.adminBlocks.filter(b => b.userId !== target.id);
+          statusStore.data.adminBlocks = statusStore.data.adminBlocks.filter(b => b.userId !== target.id);
         }
-        store.save();
+        statusStore.save();
         return sendJson(res, 200, { ok: true, adminBlocked: isAdminBlocked(target.id) });
       }
       const adminReportDel = p.match(/^\/admin\/reports\/([A-Za-z0-9\-]+)$/);
       if (req.method === 'DELETE' && adminReportDel) {
-        const before = store.data.reports.length;
-        store.data.reports = store.data.reports.filter(r => r.id !== adminReportDel[1]);
-        if (store.data.reports.length === before) return sendJson(res, 404, { error: 'דיווח לא נמצא' });
-        store.save();
+        const before = statusStore.data.reports.length;
+        statusStore.data.reports = statusStore.data.reports.filter(r => r.id !== adminReportDel[1]);
+        if (statusStore.data.reports.length === before) return sendJson(res, 404, { error: 'דיווח לא נמצא' });
+        statusStore.save();
         return sendJson(res, 200, { ok: true });
       }
       return sendJson(res, 404, { error: 'לא נמצא' });
     }
 
     if (req.method === 'POST' && p === '/link-preview') {
-      if (rateLimited('preview:' + user.id, 60, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי בקשות תצוגה מקדימה, נסה שוב מאוחר יותר' });
-      const body = await readBody(req);
+      if (rateLimited('status:' + 'preview:' + user.id, 60, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי בקשות תצוגה מקדימה, נסה שוב מאוחר יותר' });
+      const body = await readBody(req, MAX_BODY_STATUS);
       try {
         const preview = await fetchLinkPreview(body.url);
         return sendJson(res, 200, { ok: true, preview });
@@ -615,11 +650,11 @@ const server = http.createServer(async (req, res) => {
     // מחזיר videoId, ואז יוצרים סטטוס עם ה-videoId הזה.
     if (req.method === 'POST' && p === '/media/video') {
       if (isAdminBlocked(user.id) && !isOwnerUser(user)) return sendJson(res, 403, { error: 'המשתמש חסום על ידי מנהל האפליקציה' });
-      if (rateLimited('video:' + user.id, 20, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי סרטונים, נסה שוב מאוחר יותר' });
+      if (rateLimited('status:' + 'video:' + user.id, 20, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי סרטונים, נסה שוב מאוחר יותר' });
       const claimedDuration = parseInt(req.headers['x-video-duration-ms'] || '0', 10) || 0;
       const earlyError = videoError(claimedDuration, 1);
       if (earlyError) return sendJson(res, 400, { error: earlyError });
-      const tmpFile = path.join(store.videosDir, 'tmp-' + uid());
+      const tmpFile = path.join(statusStore.videosDir, 'tmp-' + uid());
       const out = fs.createWriteStream(tmpFile);
       let size = 0; let tooBig = false; const headChunks = []; let headSize = 0;
       await new Promise((resolve, reject) => {
@@ -655,18 +690,18 @@ const server = http.createServer(async (req, res) => {
       const err = videoError(durationMs, size);
       if (err) { cleanup(); return sendJson(res, 400, { error: err }); }
       const videoId = uid() + '.' + type.ext;
-      fs.renameSync(tmpFile, path.join(store.videosDir, videoId));
-      if (!Array.isArray(store.data.videos)) store.data.videos = [];
-      store.data.videos.push({ id: videoId, userId: user.id, durationMs, size,
+      fs.renameSync(tmpFile, path.join(statusStore.videosDir, videoId));
+      if (!Array.isArray(statusStore.data.videos)) statusStore.data.videos = [];
+      statusStore.data.videos.push({ id: videoId, userId: user.id, durationMs, size,
         contentType: type.contentType, createdAt: now(), usedByStatusId: null });
-      store.save();
+      statusStore.save();
       return sendJson(res, 201, { ok: true, videoId, durationMs, size });
     }
 
     if (req.method === 'POST' && p === '/statuses') {
       if (isAdminBlocked(user.id) && !isOwnerUser(user)) return sendJson(res, 403, { error: 'המשתמש חסום על ידי מנהל האפליקציה' });
-      if (rateLimited('post:' + user.id, 30, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי סטטוסים, נסה שוב מאוחר יותר' });
-      const body = await readBody(req);
+      if (rateLimited('status:' + 'post:' + user.id, 30, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי סטטוסים, נסה שוב מאוחר יותר' });
+      const body = await readBody(req, MAX_BODY_STATUS);
       const text = String(body.text || '').trim().slice(0, 1000);
       let imageId = null;
       if (body.imageBase64) {
@@ -674,12 +709,12 @@ const server = http.createServer(async (req, res) => {
         if (buf.length > MAX_IMAGE_BYTES) return sendJson(res, 400, { error: 'התמונה גדולה מדי' });
         if (buf.length < 100) return sendJson(res, 400, { error: 'תמונה לא תקינה' });
         imageId = uid() + '.jpg';
-        fs.writeFileSync(path.join(store.imagesDir, imageId), buf);
+        fs.writeFileSync(path.join(statusStore.imagesDir, imageId), buf);
       }
       let video = null;
       if (body.videoId) {
-        if (!Array.isArray(store.data.videos)) store.data.videos = [];
-        video = store.data.videos.find(v => v.id === String(body.videoId));
+        if (!Array.isArray(statusStore.data.videos)) statusStore.data.videos = [];
+        video = statusStore.data.videos.find(v => v.id === String(body.videoId));
         if (!video || video.userId !== user.id || video.usedByStatusId)
           return sendJson(res, 400, { error: 'הסרטון לא נמצא. העלה אותו שוב.' });
         const verr = videoError(video.durationMs, video.size);
@@ -699,14 +734,14 @@ const server = http.createServer(async (req, res) => {
           createdAt: t, expiresAt: t + STATUS_TTL_MS },
         link || { linkUrl: null, linkTitle: '', linkDescription: '', linkImage: null, linkSite: '' });
       if (video) video.usedByStatusId = status.id;
-      store.data.statuses.push(status);
-      store.save();
+      statusStore.data.statuses.push(status);
+      statusStore.save();
       return sendJson(res, 201, { ok: true, status: feedFor(user.id).find(s => s.id === status.id) });
     }
 
     const imgMatch = p.match(/^\/images\/([A-Za-z0-9\-]+\.jpg)$/);
     if (req.method === 'GET' && imgMatch) {
-      const file = path.join(store.imagesDir, imgMatch[1]);
+      const file = path.join(statusStore.imagesDir, imgMatch[1]);
       if (!fs.existsSync(file)) return sendJson(res, 404, { error: 'לא נמצא' });
       const data = fs.readFileSync(file);
       res.writeHead(200, { 'Content-Type': 'image/jpeg', 'Content-Length': data.length, 'Cache-Control': 'private, max-age=3600' });
@@ -716,14 +751,14 @@ const server = http.createServer(async (req, res) => {
     const vidMatch = p.match(/^\/videos\/([A-Za-z0-9\-]+\.(?:mp4|3gp|webm))$/);
     if (req.method === 'GET' && vidMatch) {
       pruneExpired();
-      const st = store.data.statuses.find(x => x.videoId === vidMatch[1]);
+      const st = statusStore.data.statuses.find(x => x.videoId === vidMatch[1]);
       if (!st) return sendJson(res, 404, { error: 'לא נמצא' });
       if (isAdminBlocked(st.userId)) return sendJson(res, 403, { error: 'אין גישה לסטטוס הזה' });
-      if (store.data.blocks.some(b => b.byUserId === user.id && b.blockedUserId === st.userId))
+      if (statusStore.data.blocks.some(b => b.byUserId === user.id && b.blockedUserId === st.userId))
         return sendJson(res, 403, { error: 'אין גישה לסטטוס הזה' });
-      const file = path.join(store.videosDir, vidMatch[1]);
+      const file = path.join(statusStore.videosDir, vidMatch[1]);
       if (!fs.existsSync(file)) return sendJson(res, 404, { error: 'לא נמצא' });
-      const meta = (store.data.videos || []).find(v => v.id === vidMatch[1]) || {};
+      const meta = (statusStore.data.videos || []).find(v => v.id === vidMatch[1]) || {};
       const contentType = meta.contentType || (vidMatch[1].endsWith('.webm') ? 'video/webm'
         : vidMatch[1].endsWith('.3gp') ? 'video/3gpp' : 'video/mp4');
       const total = fs.statSync(file).size;
@@ -748,13 +783,13 @@ const server = http.createServer(async (req, res) => {
 
     const delMatch = p.match(/^\/statuses\/([A-Za-z0-9\-]+)$/);
     if (req.method === 'DELETE' && delMatch) {
-      const s = store.data.statuses.find(x => x.id === delMatch[1]);
+      const s = statusStore.data.statuses.find(x => x.id === delMatch[1]);
       if (!s) return sendJson(res, 404, { error: 'לא נמצא' });
       if (s.userId !== user.id) return sendJson(res, 403, { error: 'אפשר למחוק רק סטטוס שלך' });
       deleteStatusFiles(s);
-      store.data.statuses = store.data.statuses.filter(x => x.id !== s.id);
-      if (Array.isArray(store.data.views)) store.data.views = store.data.views.filter(v => v.statusId !== s.id);
-      store.save();
+      statusStore.data.statuses = statusStore.data.statuses.filter(x => x.id !== s.id);
+      if (Array.isArray(statusStore.data.views)) statusStore.data.views = statusStore.data.views.filter(v => v.statusId !== s.id);
+      statusStore.save();
       return sendJson(res, 200, { ok: true });
     }
 
@@ -762,19 +797,19 @@ const server = http.createServer(async (req, res) => {
     const viewMatch = p.match(/^\/statuses\/([A-Za-z0-9\-]+)\/view$/);
     if (req.method === 'POST' && viewMatch) {
       pruneExpired();
-      const s = store.data.statuses.find(x => x.id === viewMatch[1]);
+      const s = statusStore.data.statuses.find(x => x.id === viewMatch[1]);
       if (!s) return sendJson(res, 404, { error: 'לא נמצא' });
       if (s.userId === user.id) return sendJson(res, 200, { ok: true, counted: false });
-      if (store.data.blocks.some(b => b.byUserId === s.userId && b.blockedUserId === user.id)) {
+      if (statusStore.data.blocks.some(b => b.byUserId === s.userId && b.blockedUserId === user.id)) {
         return sendJson(res, 403, { error: 'אין גישה לסטטוס הזה' });
       }
-      if (rateLimited('view:' + user.id, 300, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי צפיות, נסה שוב מאוחר יותר' });
-      if (!Array.isArray(store.data.views)) store.data.views = [];
-      const existing = store.data.views.find(v => v.statusId === s.id && v.viewerId === user.id);
+      if (rateLimited('status:' + 'view:' + user.id, 300, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי צפיות, נסה שוב מאוחר יותר' });
+      if (!Array.isArray(statusStore.data.views)) statusStore.data.views = [];
+      const existing = statusStore.data.views.find(v => v.statusId === s.id && v.viewerId === user.id);
       if (existing) return sendJson(res, 200, { ok: true, counted: false, viewedAt: existing.viewedAt });
       const view = { id: uid(), statusId: s.id, viewerId: user.id, viewedAt: now() };
-      store.data.views.push(view);
-      store.save();
+      statusStore.data.views.push(view);
+      statusStore.save();
       return sendJson(res, 201, { ok: true, counted: true, viewedAt: view.viewedAt });
     }
 
@@ -782,7 +817,7 @@ const server = http.createServer(async (req, res) => {
     const viewsMatch = p.match(/^\/statuses\/([A-Za-z0-9\-]+)\/views$/);
     if (req.method === 'GET' && viewsMatch) {
       pruneExpired();
-      const s = store.data.statuses.find(x => x.id === viewsMatch[1]);
+      const s = statusStore.data.statuses.find(x => x.id === viewsMatch[1]);
       if (!s) return sendJson(res, 404, { error: 'לא נמצא' });
       if (s.userId !== user.id) return sendJson(res, 403, { error: 'רק בעל הסטטוס רואה מי צפה' });
       const viewers = viewsFor(s.id);
@@ -791,18 +826,18 @@ const server = http.createServer(async (req, res) => {
 
     const repMatch = p.match(/^\/statuses\/([A-Za-z0-9\-]+)\/report$/);
     if (req.method === 'POST' && repMatch) {
-      const body = await readBody(req);
-      store.data.reports.push({ id: uid(), statusId: repMatch[1], byUserId: user.id, reason: String(body.reason || '').slice(0, 500), createdAt: now() });
-      store.save();
+      const body = await readBody(req, MAX_BODY_STATUS);
+      statusStore.data.reports.push({ id: uid(), statusId: repMatch[1], byUserId: user.id, reason: String(body.reason || '').slice(0, 500), createdAt: now() });
+      statusStore.save();
       return sendJson(res, 200, { ok: true, message: 'הדיווח התקבל' });
     }
 
     const blockMatch = p.match(/^\/users\/([A-Za-z0-9\-]+)\/block$/);
     if (req.method === 'POST' && blockMatch) {
       if (blockMatch[1] === user.id) return sendJson(res, 400, { error: 'אי אפשר לחסום את עצמך' });
-      if (!store.data.blocks.some(b => b.byUserId === user.id && b.blockedUserId === blockMatch[1])) {
-        store.data.blocks.push({ byUserId: user.id, blockedUserId: blockMatch[1], createdAt: now() });
-        store.save();
+      if (!statusStore.data.blocks.some(b => b.byUserId === user.id && b.blockedUserId === blockMatch[1])) {
+        statusStore.data.blocks.push({ byUserId: user.id, blockedUserId: blockMatch[1], createdAt: now() });
+        statusStore.save();
       }
       return sendJson(res, 200, { ok: true });
     }
@@ -814,11 +849,298 @@ const server = http.createServer(async (req, res) => {
     console.error(e);
     return sendJson(res, 500, { error: 'שגיאת שרת' });
   }
+}
+
+// ============================================================
+// תור לספר (/api) — מהשרת המקורי v1.0, בלי שינוי התנהגות
+// ============================================================
+// ---------- תור ----------
+function getBarber(phone) {
+  return barberStore.data.barbers.find(b => b.phone === phone) || null;
+}
+function ensureToday(barber) {
+  const today = todayIsrael();
+  if (barber.date !== today) {
+    barber.date = today;
+    barber.entries = [];
+    barber.current = 0;
+    barber.nextNumber = 1;
+    barber.paused = false;
+    // התור לא נפתח לבד בבוקר — הספר פותח אותו
+    barber.isOpen = false;
+  }
+  return barber;
+}
+function waitingEntries(barber) {
+  return barber.entries.filter(e => e.status === 'waiting').sort((a, b) => a.number - b.number);
+}
+function publicState(barber, full) {
+  ensureToday(barber);
+  const waiting = waitingEntries(barber);
+  return {
+    barber: {
+      name: barber.name, phone: barber.phone, shopName: barber.shopName,
+      openTime: barber.openTime, closeTime: barber.closeTime,
+      avgMinutes: barber.avgMinutes, isOpen: barber.isOpen, paused: barber.paused,
+      date: barber.date
+    },
+    current: barber.current,
+    nextNumber: barber.nextNumber,
+    waitingCount: waiting.length,
+    // לציבור: מספרים בלבד, בלי שמות וטלפונים של לקוחות. לספר עצמו: הכול.
+    entries: barber.entries
+      .filter(e => e.status === 'waiting' || e.status === 'serving')
+      .sort((a, b) => a.number - b.number)
+      .map(e => full
+        ? { number: e.number, name: e.name, phone: e.phone, status: e.status, source: e.source }
+        : { number: e.number, status: e.status })
+  };
+}
+function callNext(barber) {
+  // מסיים את הנוכחי וקורא לבא בתור. מחזיר את המספר שנקרא, או 0 אם אין ממתינים.
+  const cur = barber.entries.find(e => e.number === barber.current && e.status === 'serving');
+  if (cur) cur.status = 'done';
+  barber.current = 0;
+  const next = waitingEntries(barber)[0];
+  if (next) {
+    next.status = 'serving';
+    barber.current = next.number;
+    return next.number;
+  }
+  return 0;
+}
+
+
+async function handleBarber(req, res, url) {
+  const p = url.pathname;
+  try {
+
+    if (req.method === 'POST' && p === '/api/auth/request-code') {
+      const body = await readBody(req, MAX_BODY_BARBER);
+      const phone = normalizePhone(body.phone);
+      const name = cleanText(body.name, 60);
+      if (!name) return sendJson(res, 400, { error: 'צריך שם' });
+      if (!validPhone(phone)) return sendJson(res, 400, { error: 'מספר טלפון לא תקין' });
+      if (rateLimited('barber:' + 'otp:' + phone, 5, 10 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי בקשות, נסה שוב בעוד כמה דקות' });
+      const code = SMS_PROVIDER === 'dev' ? '123456' : String(crypto.randomInt(100000, 1000000));
+      barberStore.data.otps = barberStore.data.otps.filter(o => o.phone !== phone);
+      barberStore.data.otps.push({ phone, name, hash: hashCode('barber', phone, code), exp: now() + 10 * 60 * 1000, tries: 0 });
+      barberStore.save();
+      const sent = (await sendSms('barber', phone, 'קוד ההתחברות שלך לתור לספר: ' + code)).ok;
+      if (!sent) return sendJson(res, 502, { error: 'שליחת הקוד נכשלה' });
+      const out = { ok: true, smsProvider: SMS_PROVIDER };
+      if (SMS_PROVIDER === 'dev') out.devCode = code; // מצב בדיקה בלבד
+      return sendJson(res, 200, out);
+    }
+
+    if (req.method === 'POST' && p === '/api/auth/verify') {
+      const body = await readBody(req, MAX_BODY_BARBER);
+      const phone = normalizePhone(body.phone);
+      const code = String(body.code || '').trim();
+      const otp = barberStore.data.otps.find(o => o.phone === phone);
+      if (!otp || otp.exp < now()) return sendJson(res, 400, { error: 'הקוד פג, בקש קוד חדש' });
+      otp.tries++;
+      if (otp.tries > 5) { barberStore.data.otps = barberStore.data.otps.filter(o => o.phone !== phone); barberStore.save(); return sendJson(res, 429, { error: 'יותר מדי ניסיונות, בקש קוד חדש' }); }
+      if (hashCode('barber', phone, code) !== otp.hash) { barberStore.save(); return sendJson(res, 400, { error: 'קוד שגוי' }); }
+      barberStore.data.otps = barberStore.data.otps.filter(o => o.phone !== phone);
+      let user = barberStore.data.users.find(u => u.phone === phone);
+      if (!user) { user = { id: uid(), phone, name: otp.name, createdAt: now() }; barberStore.data.users.push(user); }
+      else if (otp.name) user.name = otp.name;
+      barberStore.save();
+      return sendJson(res, 200, { ok: true, token: signToken(user, 'barber'), user: { name: user.name, phone: user.phone } });
+    }
+
+    // חיפוש ספר לפי טלפון + מצב תור ציבורי (בלי התחברות, בלי פרטי לקוחות)
+    if (req.method === 'GET' && p === '/api/barber/search') {
+      const phone = normalizePhone(url.searchParams.get('phone'));
+      if (!validPhone(phone)) return sendJson(res, 400, { error: 'מספר טלפון לא תקין' });
+      const barber = getBarber(phone);
+      if (!barber) return sendJson(res, 404, { error: 'לא נמצא ספר עם המספר הזה. אולי הוא עוד לא פתח תור באפליקציה' });
+      const state = publicState(barber, false);
+      barberStore.save();
+      return sendJson(res, 200, state);
+    }
+
+    // מכאן צריך התחברות
+    const auth = verifyToken((req.headers.authorization || '').replace(/^Bearer\s+/i, ''), 'barber');
+    if (!auth) return sendJson(res, 401, { error: 'צריך להתחבר' });
+    const user = barberStore.data.users.find(u => u.id === auth.sub);
+    if (!user) return sendJson(res, 401, { error: 'צריך להתחבר מחדש' });
+
+    if (req.method === 'POST' && p === '/api/queue/join') {
+      const body = await readBody(req, MAX_BODY_BARBER);
+      const barber = getBarber(normalizePhone(body.barberPhone));
+      if (!barber) return sendJson(res, 404, { error: 'הספר לא נמצא' });
+      ensureToday(barber);
+      if (!barber.isOpen) return sendJson(res, 400, { error: 'התור סגור כרגע' });
+      const existing = barber.entries.find(e => e.phone === user.phone && (e.status === 'waiting' || e.status === 'serving'));
+      if (existing) return sendJson(res, 200, { ok: true, number: existing.number, already: true, state: publicState(barber, false) });
+      const entry = { number: barber.nextNumber++, name: user.name, phone: user.phone, status: 'waiting', source: 'app', createdAt: now() };
+      barber.entries.push(entry);
+      barberStore.save();
+      return sendJson(res, 200, { ok: true, number: entry.number, state: publicState(barber, false) });
+    }
+
+    if (req.method === 'POST' && p === '/api/queue/cancel') {
+      const body = await readBody(req, MAX_BODY_BARBER);
+      const barber = getBarber(normalizePhone(body.barberPhone));
+      if (!barber) return sendJson(res, 404, { error: 'הספר לא נמצא' });
+      ensureToday(barber);
+      const entry = barber.entries.find(e => e.phone === user.phone && e.status === 'waiting');
+      if (entry) entry.status = 'cancelled';
+      barberStore.save();
+      return sendJson(res, 200, { ok: true, state: publicState(barber, false) });
+    }
+
+    if (req.method === 'GET' && p === '/api/queue/my') {
+      const mine = [];
+      for (const barber of barberStore.data.barbers) {
+        ensureToday(barber);
+        const e = barber.entries.find(x => x.phone === user.phone && (x.status === 'waiting' || x.status === 'serving'));
+        if (e) mine.push({ barberPhone: barber.phone, shopName: barber.shopName, number: e.number, status: e.status, state: publicState(barber, false) });
+      }
+      barberStore.save();
+      return sendJson(res, 200, { tickets: mine });
+    }
+
+    // ----- פעולות ספר (רק על התור של עצמו, לפי הטלפון המחובר) -----
+    if (p.startsWith('/api/barber/')) {
+      let barber = getBarber(user.phone);
+
+      if (req.method === 'POST' && p === '/api/barber/open') {
+        const body = await readBody(req, MAX_BODY_BARBER);
+        if (!barber) {
+          barber = { phone: user.phone, name: user.name, shopName: '', openTime: '09:00', closeTime: '19:00',
+            avgMinutes: 20, isOpen: false, paused: false, date: '', current: 0, nextNumber: 1, entries: [] };
+          barberStore.data.barbers.push(barber);
+        }
+        ensureToday(barber);
+        barber.name = user.name;
+        if (body.shopName !== undefined) barber.shopName = cleanText(body.shopName, 60) || ('המספרה של ' + user.name);
+        if (body.openTime !== undefined) barber.openTime = cleanTime(body.openTime, barber.openTime);
+        if (body.closeTime !== undefined) barber.closeTime = cleanTime(body.closeTime, barber.closeTime);
+        if (body.avgMinutes !== undefined) barber.avgMinutes = Math.max(5, Math.min(120, parseInt(body.avgMinutes, 10) || 20));
+        barber.isOpen = true;
+        barber.paused = false;
+        barberStore.save();
+        return sendJson(res, 200, { ok: true, state: publicState(barber, true) });
+      }
+
+      if (!barber) return sendJson(res, 404, { error: 'עוד לא פתחת תור. לחץ פתח תור היום' });
+      ensureToday(barber);
+
+      if (req.method === 'GET' && p === '/api/barber/state') {
+        barberStore.save();
+        return sendJson(res, 200, { state: publicState(barber, true) });
+      }
+      if (req.method === 'POST' && p === '/api/barber/settings') {
+        const body = await readBody(req, MAX_BODY_BARBER);
+        if (body.shopName !== undefined) barber.shopName = cleanText(body.shopName, 60);
+        if (body.openTime !== undefined) barber.openTime = cleanTime(body.openTime, barber.openTime);
+        if (body.closeTime !== undefined) barber.closeTime = cleanTime(body.closeTime, barber.closeTime);
+        if (body.avgMinutes !== undefined) barber.avgMinutes = Math.max(5, Math.min(120, parseInt(body.avgMinutes, 10) || barber.avgMinutes));
+        if (body.isOpen !== undefined) barber.isOpen = !!body.isOpen;
+        if (body.paused !== undefined) barber.paused = !!body.paused;
+        barberStore.save();
+        return sendJson(res, 200, { ok: true, state: publicState(barber, true) });
+      }
+      if (req.method === 'POST' && p === '/api/barber/next') {
+        if (barber.paused) return sendJson(res, 400, { error: 'התור בהפסקה. חזור מהפסקה קודם' });
+        const called = callNext(barber);
+        barberStore.save();
+        return sendJson(res, 200, { ok: true, called, state: publicState(barber, true) });
+      }
+      if (req.method === 'POST' && p === '/api/barber/finish') {
+        const cur = barber.entries.find(e => e.number === barber.current && e.status === 'serving');
+        if (cur) cur.status = 'done';
+        barber.current = 0;
+        barberStore.save();
+        return sendJson(res, 200, { ok: true, state: publicState(barber, true) });
+      }
+      if (req.method === 'POST' && p === '/api/barber/skip') {
+        const body = await readBody(req, MAX_BODY_BARBER);
+        const num = parseInt(body.number, 10) || barber.current;
+        const entry = barber.entries.find(e => e.number === num && (e.status === 'waiting' || e.status === 'serving'));
+        if (entry) {
+          entry.status = 'skipped';
+          if (barber.current === num) barber.current = 0;
+        }
+        barberStore.save();
+        return sendJson(res, 200, { ok: true, state: publicState(barber, true) });
+      }
+      if (req.method === 'POST' && p === '/api/barber/cancel-entry') {
+        const body = await readBody(req, MAX_BODY_BARBER);
+        const num = parseInt(body.number, 10);
+        const entry = barber.entries.find(e => e.number === num && (e.status === 'waiting' || e.status === 'serving'));
+        if (entry) {
+          entry.status = 'cancelled';
+          if (barber.current === num) barber.current = 0;
+        }
+        barberStore.save();
+        return sendJson(res, 200, { ok: true, state: publicState(barber, true) });
+      }
+      if (req.method === 'POST' && p === '/api/barber/add-walkin') {
+        const body = await readBody(req, MAX_BODY_BARBER);
+        const name = cleanText(body.name, 60);
+        const phone = body.phone ? normalizePhone(body.phone) : '';
+        if (!name) return sendJson(res, 400, { error: 'צריך שם לקוח' });
+        if (phone && !validPhone(phone)) return sendJson(res, 400, { error: 'מספר טלפון לא תקין' });
+        if (!barber.isOpen) return sendJson(res, 400, { error: 'התור סגור. פתח את התור קודם' });
+        const entry = { number: barber.nextNumber++, name, phone, status: 'waiting', source: 'walkin', createdAt: now() };
+        barber.entries.push(entry);
+        barberStore.save();
+        return sendJson(res, 200, { ok: true, number: entry.number, state: publicState(barber, true) });
+      }
+      if (req.method === 'POST' && p === '/api/barber/reset-day') {
+        barber.entries = [];
+        barber.current = 0;
+        barber.nextNumber = 1;
+        barber.paused = false;
+        barber.date = todayIsrael();
+        barberStore.save();
+        return sendJson(res, 200, { ok: true, state: publicState(barber, true) });
+      }
+    }
+
+    return sendJson(res, 404, { error: 'לא נמצא' });
+  } catch (e) {
+    if (e.message === 'bad_json') return sendJson(res, 400, { error: 'בקשה לא תקינה' });
+    if (e.message === 'too_large') return sendJson(res, 413, { error: 'בקשה גדולה מדי' });
+    console.error(e);
+    return sendJson(res, 500, { error: 'שגיאת שרת' });
+  }
+}
+
+// ---------- שרת אחד, ניתוב לפי נתיב ----------
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, 'http://localhost');
+  const p = url.pathname;
+  // /health אחד לשני השירותים, עם כל השדות שכל שרת מקורי החזיר:
+  // StatusOne: ok, smsProvider, ownerConfigured, maxVideoDurationMs, maxVideoBytes
+  // תור לספר: ok, app, version, smsProvider (app/version כעת מתארים את השרת המשולב,
+  // והגרסאות של כל אפליקציה נמצאות תחת services)
+  if (req.method === 'GET' && p === '/health') {
+    return sendJson(res, 200, {
+      ok: true,
+      app: 'combined',
+      version: '1.0.0',
+      services: [
+        { name: 'statusone', version: '1.7.0', basePath: '/' },
+        { name: 'barber-queue', version: '1.0.0', basePath: '/api' }
+      ],
+      smsProvider: SMS_PROVIDER,
+      ownerConfigured: !!(OWNER_PHONE && validPhone(OWNER_PHONE)),
+      maxVideoDurationMs: MAX_VIDEO_DURATION_MS,
+      maxVideoBytes: MAX_VIDEO_BYTES
+    });
+  }
+  if (p === '/api' || p.startsWith('/api/')) return handleBarber(req, res, url);
+  return handleStatus(req, res, url);
 });
 
 if (require.main === module) {
-  server.listen(PORT, () => console.log('StatusOne — שרת מאזין על פורט ' + PORT + ' (SMS: ' + SMS_PROVIDER + ')'));
+  server.listen(PORT, () => console.log('שרת משולב (StatusOne + תור לספר) — מאזין על פורט ' + server.address().port + ' (SMS: ' + SMS_PROVIDER + ')'));
 }
-module.exports = { server, store, normalizePhone, validPhone, feedFor, viewsFor, STATUS_TTL_MS, isOwnerPhone, isOwnerUser, isAdminBlocked,
+module.exports = { server, statusStore, barberStore, normalizePhone, validPhone, feedFor, viewsFor, STATUS_TTL_MS, isOwnerPhone, isOwnerUser, isAdminBlocked,
   isPrivateIp, validatePreviewUrl, parseLinkPreview, sanitizeLink, extractUrlFromText, fetchLinkPreview,
   detectVideoType, mp4DurationMs, videoError, MAX_VIDEO_DURATION_MS, MAX_VIDEO_BYTES };
