@@ -1,7 +1,8 @@
-// שרת משולב — StatusOne + תור לספר, Node בלי תלויות חיצוניות.
-// שירות אחד ב-Render במקום שניים: StatusOne בשורש (/auth/*, /statuses, /admin/*, /media/video),
-// תור לספר תחת /api/* — בדיוק כמו בשרתים המקוריים, בלי לשנות את האפליקציות.
-// אחסון נפרד לכל אפליקציה בתוך DATA_DIR: status/ (data.json + images + videos), barber/ (data.json).
+// שרת משולב — StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress, Node בלי תלויות חיצוניות.
+// שירות אחד ב-Render: StatusOne בשורש (/auth/*, /statuses, /admin/*, /media/video),
+// תור לספר תחת /api/*, מיקום משפחתי תחת /family/*, קישורי AliExpress תחת /links/* —
+// בדיוק כמו בשרתים המקוריים, בלי לשנות את האפליקציות הקיימות.
+// אחסון נפרד לכל אפליקציה בתוך DATA_DIR: status/ (data.json + images + videos), barber/ (data.json), family/ (data.json), links/ (data.json).
 'use strict';
 const http = require('http');
 const https = require('https');
@@ -20,6 +21,8 @@ const IS_PROD = process.env.NODE_ENV === 'production';
 const STATUS_TTL_MS = 24 * 60 * 60 * 1000;
 const MAX_BODY_STATUS = 3 * 1024 * 1024; // StatusOne: JSON, כולל תמונה base64
 const MAX_BODY_BARBER = 256 * 1024;      // תור לספר
+const MAX_BODY_FAMILY = 64 * 1024;       // מיקום משפחתי
+const MAX_BODY_LINKS = 64 * 1024;        // קישורי AliExpress
 const MAX_IMAGE_BYTES = 1.5 * 1024 * 1024;
 const MAX_VIDEO_DURATION_MS = 2 * 60 * 1000; // סרטון עד שתי דקות
 const MAX_VIDEO_BYTES = (parseInt(process.env.MAX_VIDEO_MB || '30', 10) || 30) * 1024 * 1024;
@@ -60,6 +63,10 @@ const statusStore = new JsonStore(path.join(DATA_DIR, 'status'),
   ['images', 'videos']);
 const barberStore = new JsonStore(path.join(DATA_DIR, 'barber'),
   { users: [], otps: [], barbers: [] }, []);
+const familyStore = new JsonStore(path.join(DATA_DIR, 'family'),
+  { members: [] }, []);
+const linksStore = new JsonStore(path.join(DATA_DIR, 'links'),
+  { members: [], links: [], raffles: [] }, []);
 
 // ---------- עזרים משותפים ----------
 const now = () => Date.now();
@@ -1111,6 +1118,220 @@ async function handleBarber(req, res, url) {
   }
 }
 
+// ============================================================
+// מיקום משפחתי (/family) — שיתוף מיקום חי לפי קוד משפחה
+// ============================================================
+// מודל פשוט כמו Life360 בקטן: הורה בוחר קוד משפחה (4–10 ספרות), כל בני
+// המשפחה נרשמים עם אותו קוד + שם + טלפון + תפקיד (parent/child).
+// הילד שולח מיקום כל כמה דקות, ההורה קורא את רשימת החברים ורואה לכל ילד
+// מיקום אחרון וזמן עדכון. בלי טוקנים: הקוד הוא הסוד המשפחתי המשותף —
+// מתאים לשימוש בתוך משפחה, לא אבטחה חזקה מול זרים שיודעים את הקוד.
+function normalizeFamilyCode(c) {
+  return String(c == null ? '' : c).replace(/\D/g, '');
+}
+function validFamilyCode(c) { return /^\d{4,10}$/.test(c); }
+function familyMember(code, phone) {
+  if (!Array.isArray(familyStore.data.members)) familyStore.data.members = [];
+  return familyStore.data.members.find(m => m.familyCode === code && m.phone === phone) || null;
+}
+function publicFamilyMember(m) {
+  return {
+    role: m.role, name: m.name || '', phone: m.phone,
+    lat: (typeof m.lat === 'number') ? m.lat : null,
+    lng: (typeof m.lng === 'number') ? m.lng : null,
+    updatedAt: m.lastTs || 0,
+    registeredAt: m.createdAt || 0
+  };
+}
+
+async function handleFamily(req, res, url) {
+  const p = url.pathname;
+  try {
+    if (req.method === 'GET' && p === '/family/health') {
+      return sendJson(res, 200, { ok: true, family: 'ok' });
+    }
+
+    if (req.method === 'POST' && p === '/family/register') {
+      const body = await readBody(req, MAX_BODY_FAMILY);
+      const code = normalizeFamilyCode(body.familyCode);
+      const role = (body.role === 'parent' || body.role === 'child') ? body.role : '';
+      const name = cleanText(body.name, 60);
+      const phone = normalizePhone(body.phone);
+      if (!validFamilyCode(code)) return sendJson(res, 400, { error: 'קוד משפחה לא תקין (4 עד 10 ספרות)' });
+      if (!role) return sendJson(res, 400, { error: 'צריך לבחור תפקיד: הורה או ילד' });
+      if (!name) return sendJson(res, 400, { error: 'צריך שם' });
+      if (!validPhone(phone)) return sendJson(res, 400, { error: 'מספר טלפון לא תקין' });
+      if (rateLimited('family:register:' + code + ':' + phone, 20, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי בקשות, נסה שוב מאוחר יותר' });
+      let m = familyMember(code, phone);
+      if (!m) {
+        m = { familyCode: code, role, name, phone, lat: null, lng: null, lastTs: 0, createdAt: now() };
+        familyStore.data.members.push(m);
+      } else {
+        m.role = role; m.name = name; // רישום חוזר מעדכן שם/תפקיד, לא יוצר כפילות
+      }
+      familyStore.save();
+      return sendJson(res, 200, { ok: true, member: publicFamilyMember(m) });
+    }
+
+    if (req.method === 'POST' && p === '/family/location') {
+      const body = await readBody(req, MAX_BODY_FAMILY);
+      const code = normalizeFamilyCode(body.familyCode);
+      const phone = normalizePhone(body.phone);
+      const lat = Number(body.lat), lng = Number(body.lng);
+      if (!validFamilyCode(code)) return sendJson(res, 400, { error: 'קוד משפחה לא תקין' });
+      if (!validPhone(phone)) return sendJson(res, 400, { error: 'מספר טלפון לא תקין' });
+      if (!isFinite(lat) || !isFinite(lng) || lat < -90 || lat > 90 || lng < -180 || lng > 180)
+        return sendJson(res, 400, { error: 'מיקום לא תקין' });
+      const m = familyMember(code, phone);
+      if (!m) return sendJson(res, 404, { error: 'החבר לא רשום במשפחה הזו. צריך להירשם קודם.' });
+      if (rateLimited('family:loc:' + code + ':' + phone, 240, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי עדכוני מיקום, נסה שוב מאוחר יותר' });
+      let ts = Number(body.ts);
+      if (!isFinite(ts) || ts <= 0 || ts > now() + 5 * 60 * 1000) ts = now(); // חותמת עתידית/חסרה — זמן השרת
+      m.lat = lat; m.lng = lng; m.lastTs = ts;
+      familyStore.save();
+      return sendJson(res, 200, { ok: true, updatedAt: ts });
+    }
+
+    if (req.method === 'GET' && p === '/family/members') {
+      const code = normalizeFamilyCode(url.searchParams.get('code'));
+      if (!validFamilyCode(code)) return sendJson(res, 400, { error: 'קוד משפחה לא תקין' });
+      if (!Array.isArray(familyStore.data.members)) familyStore.data.members = [];
+      const members = familyStore.data.members
+        .filter(m => m.familyCode === code)
+        .map(publicFamilyMember)
+        .sort((a, b) => (a.role === b.role ? 0 : a.role === 'child' ? -1 : 1) || String(a.name).localeCompare(String(b.name)));
+      return sendJson(res, 200, { ok: true, members });
+    }
+
+    return sendJson(res, 404, { error: 'לא נמצא' });
+  } catch (e) {
+    if (e.message === 'too_large') return sendJson(res, 413, { error: 'הבקשה גדולה מדי' });
+    if (e.message === 'bad_json') return sendJson(res, 400, { error: 'בקשה לא תקינה' });
+    console.error(e);
+    return sendJson(res, 500, { error: 'שגיאת שרת' });
+  }
+}
+
+// ============================================================
+// קישורי AliExpress (/links) — שיתוף קישורים + הגרלה חודשית
+// ============================================================
+// מודל פשוט: נרשמים עם שם וטלפון (בלי SMS ובלי טוקן), משתפים קישורים,
+// כולם רואים את הפיד ואת רשימת החברים, וההגרלה רצה על המכשיר מתוך רשימת
+// הנרשמים — השרת רק שומר את הזוכה ואת היסטוריית הזוכים.
+function linksMember(phone) {
+  if (!Array.isArray(linksStore.data.members)) linksStore.data.members = [];
+  return linksStore.data.members.find(m => m.phone === phone) || null;
+}
+function publicLinksMember(m) {
+  return { name: m.name || '', phone: m.phone, joinedAt: m.joinedAt || 0 };
+}
+function publicSharedLink(l) {
+  const m = linksMember(l.phone);
+  return { id: l.id, url: l.url, title: l.title || '', phone: l.phone,
+    previewImage: l.previewImage || '', previewTitle: l.previewTitle || '',
+    sharedBy: l.name || (m ? m.name : ''), createdAt: l.createdAt || 0 };
+}
+function publicRaffle(r) {
+  return { id: r.id, winnerPhone: r.winnerPhone, winnerName: r.winnerName || '',
+    prize: r.prize || '', createdAt: r.createdAt || 0 };
+}
+function validHttpUrl(raw) {
+  let u;
+  try { u = new URL(String(raw || '').trim()); } catch (e) { return null; }
+  if (u.protocol !== 'http:' && u.protocol !== 'https:') return null;
+  if (u.username || u.password) return null;
+  if (!u.hostname) return null;
+  if (String(raw).length > 2048) return null;
+  return u.toString();
+}
+
+async function handleLinks(req, res, url) {
+  const p = url.pathname;
+  try {
+    if (req.method === 'GET' && p === '/links/health') {
+      return sendJson(res, 200, { ok: true, links: 'ok' });
+    }
+
+    if (req.method === 'POST' && p === '/links/register') {
+      const body = await readBody(req, MAX_BODY_LINKS);
+      const name = cleanText(body.name, 60);
+      const phone = normalizePhone(body.phone);
+      if (!name) return sendJson(res, 400, { error: 'צריך שם' });
+      if (!validPhone(phone)) return sendJson(res, 400, { error: 'מספר טלפון לא תקין' });
+      if (rateLimited('links:register:' + phone, 20, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי בקשות, נסה שוב מאוחר יותר' });
+      let m = linksMember(phone);
+      if (!m) {
+        m = { name, phone, joinedAt: now() };
+        linksStore.data.members.push(m);
+      } else {
+        m.name = name; // הרשמה חוזרת עם אותו טלפון מעדכנת את השם, לא יוצרת כפילות
+      }
+      linksStore.save();
+      return sendJson(res, 200, { ok: true, member: publicLinksMember(m) });
+    }
+
+    if (req.method === 'POST' && p === '/links/share') {
+      const body = await readBody(req, MAX_BODY_LINKS);
+      const phone = normalizePhone(body.phone);
+      if (!validPhone(phone)) return sendJson(res, 400, { error: 'מספר טלפון לא תקין' });
+      const m = linksMember(phone);
+      if (!m) return sendJson(res, 404, { error: 'צריך להירשם קודם כדי לשתף קישור' });
+      const linkUrl = validHttpUrl(body.url);
+      if (!linkUrl) return sendJson(res, 400, { error: 'קישור לא תקין. צריך קישור http או https.' });
+      if (rateLimited('links:share:' + phone, 60, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי קישורים, נסה שוב מאוחר יותר' });
+      // תצוגה מקדימה (og:image / og:title שהאפליקציה חילצה מהעמוד) — אופציונלי;
+      // previewImage חייב להיות URL http/https תקין, אחרת פשוט לא נשמר.
+      const previewImage = body.previewImage ? (validHttpUrl(body.previewImage) || '') : '';
+      const link = { id: uid(), phone, name: m.name, url: linkUrl,
+        title: cleanText(body.title, 120),
+        previewImage, previewTitle: cleanText(body.previewTitle, 200),
+        createdAt: now() };
+      if (!Array.isArray(linksStore.data.links)) linksStore.data.links = [];
+      linksStore.data.links.push(link);
+      linksStore.save();
+      return sendJson(res, 201, { ok: true, link: publicSharedLink(link) });
+    }
+
+    if (req.method === 'GET' && p === '/links/feed') {
+      if (!Array.isArray(linksStore.data.links)) linksStore.data.links = [];
+      const links = linksStore.data.links.map(publicSharedLink).sort((a, b) => b.createdAt - a.createdAt);
+      return sendJson(res, 200, { ok: true, count: links.length, links });
+    }
+
+    if (req.method === 'GET' && p === '/links/members') {
+      const members = linksStore.data.members.map(publicLinksMember).sort((a, b) => a.joinedAt - b.joinedAt);
+      return sendJson(res, 200, { ok: true, count: members.length, members });
+    }
+
+    if (req.method === 'POST' && p === '/links/raffle') {
+      const body = await readBody(req, MAX_BODY_LINKS);
+      const winnerPhone = normalizePhone(body.winnerPhone);
+      if (!validPhone(winnerPhone)) return sendJson(res, 400, { error: 'מספר טלפון לא תקין' });
+      const winner = linksMember(winnerPhone);
+      if (!winner) return sendJson(res, 404, { error: 'הזוכה לא נמצא ברשימת הנרשמים' });
+      const raffle = { id: uid(), winnerPhone, winnerName: winner.name,
+        prize: cleanText(body.prize, 120), createdAt: now() };
+      if (!Array.isArray(linksStore.data.raffles)) linksStore.data.raffles = [];
+      linksStore.data.raffles.push(raffle);
+      linksStore.save();
+      return sendJson(res, 201, { ok: true, raffle: publicRaffle(raffle) });
+    }
+
+    if (req.method === 'GET' && p === '/links/raffles') {
+      if (!Array.isArray(linksStore.data.raffles)) linksStore.data.raffles = [];
+      const raffles = linksStore.data.raffles.map(publicRaffle).sort((a, b) => b.createdAt - a.createdAt);
+      return sendJson(res, 200, { ok: true, count: raffles.length, raffles });
+    }
+
+    return sendJson(res, 404, { error: 'לא נמצא' });
+  } catch (e) {
+    if (e.message === 'too_large') return sendJson(res, 413, { error: 'הבקשה גדולה מדי' });
+    if (e.message === 'bad_json') return sendJson(res, 400, { error: 'בקשה לא תקינה' });
+    console.error(e);
+    return sendJson(res, 500, { error: 'שגיאת שרת' });
+  }
+}
+
 // ---------- שרת אחד, ניתוב לפי נתיב ----------
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
@@ -1123,11 +1344,15 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.0.0',
+      version: '1.2.0',
       services: [
         { name: 'statusone', version: '1.7.0', basePath: '/' },
-        { name: 'barber-queue', version: '1.0.0', basePath: '/api' }
+        { name: 'barber-queue', version: '1.0.0', basePath: '/api' },
+        { name: 'family-locator', version: '3.0.0', basePath: '/family' },
+        { name: 'links', version: '1.1.0', basePath: '/links' }
       ],
+      family: 'ok',
+      links: 'ok',
       smsProvider: SMS_PROVIDER,
       ownerConfigured: !!(OWNER_PHONE && validPhone(OWNER_PHONE)),
       maxVideoDurationMs: MAX_VIDEO_DURATION_MS,
@@ -1135,12 +1360,15 @@ const server = http.createServer(async (req, res) => {
     });
   }
   if (p === '/api' || p.startsWith('/api/')) return handleBarber(req, res, url);
+  if (p === '/family' || p.startsWith('/family/')) return handleFamily(req, res, url);
+  if (p === '/links' || p.startsWith('/links/')) return handleLinks(req, res, url);
   return handleStatus(req, res, url);
 });
 
 if (require.main === module) {
-  server.listen(PORT, () => console.log('שרת משולב (StatusOne + תור לספר) — מאזין על פורט ' + server.address().port + ' (SMS: ' + SMS_PROVIDER + ')'));
+  server.listen(PORT, () => console.log('שרת משולב (StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress) — מאזין על פורט ' + server.address().port + ' (SMS: ' + SMS_PROVIDER + ')'));
 }
-module.exports = { server, statusStore, barberStore, normalizePhone, validPhone, feedFor, viewsFor, STATUS_TTL_MS, isOwnerPhone, isOwnerUser, isAdminBlocked,
+module.exports = { server, statusStore, barberStore, familyStore, linksStore, normalizePhone, validPhone, feedFor, viewsFor, STATUS_TTL_MS, isOwnerPhone, isOwnerUser, isAdminBlocked,
+  normalizeFamilyCode, validFamilyCode, handleFamily, handleLinks, validHttpUrl,
   isPrivateIp, validatePreviewUrl, parseLinkPreview, sanitizeLink, extractUrlFromText, fetchLinkPreview,
   detectVideoType, mp4DurationMs, videoError, MAX_VIDEO_DURATION_MS, MAX_VIDEO_BYTES };

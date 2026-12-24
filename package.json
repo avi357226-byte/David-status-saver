@@ -1,1 +1,1 @@
-{"description":"שרת משולב — StatusOne + תור לספר, Node בלי תלויות","engines":{"node":">=18"},"main":"server.js","name":"david-combined-server","private":true,"scripts":{"start":"node server.js"},"version":"1.0.0"}
+{"description":"שרת משולב — StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress, Node בלי תלויות","engines":{"node":">=18"},"main":"server.js","name":"david-combined-server","private":true,"scripts":{"start":"node server.js"},"version":"1.2.0"}
