@@ -1,8 +1,8 @@
-// שרת משולב — StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress, Node בלי תלויות חיצוניות.
+// שרת משולב — StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress + שעון נוכחות, Node בלי תלויות חיצוניות.
 // שירות אחד ב-Render: StatusOne בשורש (/auth/*, /statuses, /admin/*, /media/video),
-// תור לספר תחת /api/*, מיקום משפחתי תחת /family/*, קישורי AliExpress תחת /links/* —
-// בדיוק כמו בשרתים המקוריים, בלי לשנות את האפליקציות הקיימות.
-// אחסון נפרד לכל אפליקציה בתוך DATA_DIR: status/ (data.json + images + videos), barber/ (data.json), family/ (data.json), links/ (data.json).
+// תור לספר תחת /api/*, מיקום משפחתי תחת /family/*, קישורי AliExpress תחת /links/*,
+// שעון נוכחות תחת /attendance/* — בדיוק כמו בשרתים המקוריים, בלי לשנות את האפליקציות הקיימות.
+// אחסון נפרד לכל אפליקציה בתוך DATA_DIR: status/ (data.json + images + videos), barber/ (data.json), family/ (data.json), links/ (data.json), attendance/ (data.json).
 'use strict';
 const http = require('http');
 const https = require('https');
@@ -23,6 +23,7 @@ const MAX_BODY_STATUS = 3 * 1024 * 1024; // StatusOne: JSON, כולל תמונה
 const MAX_BODY_BARBER = 256 * 1024;      // תור לספר
 const MAX_BODY_FAMILY = 64 * 1024;       // מיקום משפחתי
 const MAX_BODY_LINKS = 64 * 1024;        // קישורי AliExpress
+const MAX_BODY_ATTENDANCE = 64 * 1024;   // שעון נוכחות
 const MAX_IMAGE_BYTES = 1.5 * 1024 * 1024;
 const MAX_VIDEO_DURATION_MS = 2 * 60 * 1000; // סרטון עד שתי דקות
 const MAX_VIDEO_BYTES = (parseInt(process.env.MAX_VIDEO_MB || '30', 10) || 30) * 1024 * 1024;
@@ -67,6 +68,8 @@ const familyStore = new JsonStore(path.join(DATA_DIR, 'family'),
   { members: [] }, []);
 const linksStore = new JsonStore(path.join(DATA_DIR, 'links'),
   { members: [], links: [], raffles: [] }, []);
+const attendanceStore = new JsonStore(path.join(DATA_DIR, 'attendance'),
+  { employees: [], clocks: [] }, []);
 
 // ---------- עזרים משותפים ----------
 const now = () => Date.now();
@@ -1332,6 +1335,195 @@ async function handleLinks(req, res, url) {
   }
 }
 
+// ============================================================
+// שעון נוכחות (/attendance) — החתמות כניסה/יציאה לעסק לפי קוד עסק
+// ============================================================
+// מודל פשוט: המעסיק בוחר קוד עסק, כל עובד נרשם עם שם + טלפון + אותו קוד.
+// הזמן נקבע תמיד בשרת (שעון ישראל) — האפליקציה לא שולחת זמן בכלל, כך שאי
+// אפשר לזייף שעות מהטלפון. כניסה כפולה בלי יציאה ויציאה בלי כניסה נדחות.
+// בלי טוקנים ובלי SMS: קוד העסק הוא הסוד המשותף (מצב בדיקה).
+const IL_DTF = new Intl.DateTimeFormat('en-GB', {
+  timeZone: 'Asia/Jerusalem', year: 'numeric', month: '2-digit', day: '2-digit',
+  hour: '2-digit', minute: '2-digit', hourCycle: 'h23'
+});
+function israelParts(ts) {
+  const parts = {};
+  for (const p of IL_DTF.formatToParts(new Date(ts))) parts[p.type] = p.value;
+  return {
+    date: parts.year + '-' + parts.month + '-' + parts.day,
+    time: parts.hour + ':' + parts.minute,
+    month: parts.year + '-' + parts.month
+  };
+}
+function normalizeBusinessCode(c) {
+  return String(c == null ? '' : c).trim().replace(/\s+/g, ' ');
+}
+function validBusinessCode(c) { return c.length >= 2 && c.length <= 24; }
+function attEmployees() {
+  if (!Array.isArray(attendanceStore.data.employees)) attendanceStore.data.employees = [];
+  return attendanceStore.data.employees;
+}
+function attClocksAll() {
+  if (!Array.isArray(attendanceStore.data.clocks)) attendanceStore.data.clocks = [];
+  return attendanceStore.data.clocks;
+}
+function attEmployee(code, phone) {
+  return attEmployees().find(e => e.businessCode === code && e.phone === phone) || null;
+}
+function attClocksOf(code, phone) {
+  return attClocksAll()
+    .filter(c => c.businessCode === code && (phone == null || c.phone === phone))
+    .slice()
+    .sort((a, b) => a.ts - b.ts);
+}
+// ההחתמה האחרונה של העובד: אם היא כניסה — יש כניסה פתוחה.
+function attOpenClock(code, phone) {
+  const list = attClocksOf(code, phone);
+  if (!list.length) return null;
+  const last = list[list.length - 1];
+  return last.type === 'in' ? last : null;
+}
+function publicClock(c) {
+  const e = attEmployee(c.businessCode, c.phone);
+  return { id: c.id, phone: c.phone, name: e ? e.name : '', type: c.type,
+    ts: c.ts, date: c.date, time: c.time };
+}
+// זיווג כניסה→יציאה מתוך רשימת החתמות ממוינת. דקות של זוג נספרות ליום של
+// הכניסה (כך משמרת לילה שחוצה חצות נספרת כולה ביום שהתחילה). מחזיר גם
+// מפת דקות לפי תאריך ואת הכניסה הפתוחה האחרונה אם יש.
+function attPair(clocks) {
+  const byDate = new Map();
+  let totalMinutes = 0;
+  let open = null;
+  for (const c of clocks) {
+    if (c.type === 'in') {
+      open = c; // כניסה על כניסה לא אמורה לקרות (השרת חוסם), הגנה בלבד
+    } else if (c.type === 'out' && open) {
+      const mins = Math.max(0, Math.floor((c.ts - open.ts) / 60000));
+      totalMinutes += mins;
+      byDate.set(open.date, (byDate.get(open.date) || 0) + mins);
+      open = null;
+    }
+  }
+  return { totalMinutes, byDate, open };
+}
+function hoursOf(minutes) { return Math.round((minutes / 60) * 100) / 100; }
+
+function attReport(code, month) {
+  const employees = attEmployees()
+    .filter(e => e.businessCode === code)
+    .sort((a, b) => String(a.name).localeCompare(String(b.name)))
+    .map(e => {
+      const clocks = attClocksOf(code, e.phone);
+      const pair = attPair(clocks);
+      const dayMap = new Map();
+      for (const c of clocks) {
+        if (c.month !== month) continue;
+        if (!dayMap.has(c.date)) dayMap.set(c.date, { date: c.date, entries: [], minutes: 0, open: false });
+        dayMap.get(c.date).entries.push(publicClock(c));
+      }
+      let totalMinutes = 0;
+      for (const [date, mins] of pair.byDate) {
+        if (!date.startsWith(month)) continue;
+        totalMinutes += mins;
+        if (!dayMap.has(date)) dayMap.set(date, { date, entries: [], minutes: 0, open: false });
+        dayMap.get(date).minutes = mins;
+      }
+      if (pair.open && pair.open.month === month && dayMap.has(pair.open.date)) {
+        dayMap.get(pair.open.date).open = true;
+      }
+      const days = Array.from(dayMap.values()).sort((a, b) => a.date < b.date ? -1 : 1);
+      for (const d of days) d.hours = hoursOf(d.minutes);
+      return { name: e.name, phone: e.phone, days, totalMinutes, totalHours: hoursOf(totalMinutes) };
+    });
+  return { month, employees };
+}
+
+async function handleAttendance(req, res, url) {
+  const p = url.pathname;
+  try {
+    if (req.method === 'GET' && p === '/attendance/health') {
+      return sendJson(res, 200, { ok: true, attendance: 'ok' });
+    }
+
+    if (req.method === 'POST' && p === '/attendance/register') {
+      const body = await readBody(req, MAX_BODY_ATTENDANCE);
+      const name = cleanText(body.name, 60);
+      const phone = normalizePhone(body.phone);
+      const code = normalizeBusinessCode(body.businessCode);
+      if (!name) return sendJson(res, 400, { error: 'צריך שם' });
+      if (!validPhone(phone)) return sendJson(res, 400, { error: 'מספר טלפון לא תקין' });
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין (2 עד 24 תווים)' });
+      if (rateLimited('attendance:register:' + code + ':' + phone, 20, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי בקשות, נסה שוב מאוחר יותר' });
+      let e = attEmployee(code, phone);
+      if (!e) {
+        e = { businessCode: code, name, phone, createdAt: now(), updatedAt: now() };
+        attEmployees().push(e);
+      } else {
+        e.name = name; e.updatedAt = now(); // רישום חוזר מעדכן שם, לא יוצר כפילות
+      }
+      attendanceStore.save();
+      return sendJson(res, 200, { ok: true, employee: { name: e.name, phone: e.phone, businessCode: e.businessCode } });
+    }
+
+    if (req.method === 'POST' && p === '/attendance/clock') {
+      const body = await readBody(req, MAX_BODY_ATTENDANCE);
+      const phone = normalizePhone(body.phone);
+      const code = normalizeBusinessCode(body.businessCode);
+      const type = (body.type === 'in' || body.type === 'out') ? body.type : '';
+      if (!validPhone(phone)) return sendJson(res, 400, { error: 'מספר טלפון לא תקין' });
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין' });
+      if (!type) return sendJson(res, 400, { error: 'צריך לבחור כניסה או יציאה' });
+      const emp = attEmployee(code, phone);
+      if (!emp) return sendJson(res, 404, { error: 'העובד לא רשום בעסק הזה. צריך להירשם קודם.' });
+      if (rateLimited('attendance:clock:' + code + ':' + phone, 120, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי החתמות, נסה שוב מאוחר יותר' });
+      const open = attOpenClock(code, phone);
+      if (type === 'in' && open) {
+        return sendJson(res, 400, { error: 'כבר החתמת כניסה בשעה ' + open.time + ' (' + open.date + '). צריך להחתים יציאה קודם.' });
+      }
+      if (type === 'out' && !open) {
+        return sendJson(res, 400, { error: 'אין כניסה פתוחה. צריך להחתים כניסה קודם.' });
+      }
+      // הזמן נקבע כאן, בשרת, בשעון ישראל — לא מגיע מהטלפון בכלל.
+      const ts = now();
+      const parts = israelParts(ts);
+      const rec = { id: uid(), businessCode: code, phone, type, ts, date: parts.date, time: parts.time, month: parts.month };
+      attClocksAll().push(rec);
+      attendanceStore.save();
+      return sendJson(res, 201, { ok: true, clock: publicClock(rec), state: type === 'in' ? 'in' : 'out' });
+    }
+
+    if (req.method === 'GET' && p === '/attendance/today') {
+      const code = normalizeBusinessCode(url.searchParams.get('code'));
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין' });
+      const today = todayIsrael();
+      const present = [];
+      for (const e of attEmployees().filter(x => x.businessCode === code)) {
+        const open = attOpenClock(code, e.phone);
+        if (open) present.push({ name: e.name, phone: e.phone, since: open.time, sinceDate: open.date, sinceTs: open.ts });
+      }
+      present.sort((a, b) => a.sinceTs - b.sinceTs);
+      const clocks = attClocksOf(code, null).filter(c => c.date === today).map(publicClock);
+      return sendJson(res, 200, { ok: true, date: today, present, clocks });
+    }
+
+    if (req.method === 'GET' && p === '/attendance/report') {
+      const code = normalizeBusinessCode(url.searchParams.get('code'));
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין' });
+      let month = String(url.searchParams.get('month') || '');
+      if (!/^\d{4}-\d{2}$/.test(month)) month = israelParts(now()).month;
+      return sendJson(res, 200, Object.assign({ ok: true }, attReport(code, month)));
+    }
+
+    return sendJson(res, 404, { error: 'לא נמצא' });
+  } catch (e) {
+    if (e.message === 'too_large') return sendJson(res, 413, { error: 'הבקשה גדולה מדי' });
+    if (e.message === 'bad_json') return sendJson(res, 400, { error: 'בקשה לא תקינה' });
+    console.error(e);
+    return sendJson(res, 500, { error: 'שגיאת שרת' });
+  }
+}
+
 // ---------- שרת אחד, ניתוב לפי נתיב ----------
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
@@ -1344,15 +1536,17 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.2.0',
+      version: '1.3.0',
       services: [
         { name: 'statusone', version: '1.7.0', basePath: '/' },
         { name: 'barber-queue', version: '1.0.0', basePath: '/api' },
         { name: 'family-locator', version: '3.0.0', basePath: '/family' },
-        { name: 'links', version: '1.1.0', basePath: '/links' }
+        { name: 'links', version: '1.1.0', basePath: '/links' },
+        { name: 'attendance', version: '1.0.0', basePath: '/attendance' }
       ],
       family: 'ok',
       links: 'ok',
+      attendance: 'ok',
       smsProvider: SMS_PROVIDER,
       ownerConfigured: !!(OWNER_PHONE && validPhone(OWNER_PHONE)),
       maxVideoDurationMs: MAX_VIDEO_DURATION_MS,
@@ -1362,13 +1556,14 @@ const server = http.createServer(async (req, res) => {
   if (p === '/api' || p.startsWith('/api/')) return handleBarber(req, res, url);
   if (p === '/family' || p.startsWith('/family/')) return handleFamily(req, res, url);
   if (p === '/links' || p.startsWith('/links/')) return handleLinks(req, res, url);
+  if (p === '/attendance' || p.startsWith('/attendance/')) return handleAttendance(req, res, url);
   return handleStatus(req, res, url);
 });
 
 if (require.main === module) {
-  server.listen(PORT, () => console.log('שרת משולב (StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress) — מאזין על פורט ' + server.address().port + ' (SMS: ' + SMS_PROVIDER + ')'));
+  server.listen(PORT, () => console.log('שרת משולב (StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress + שעון נוכחות) — מאזין על פורט ' + server.address().port + ' (SMS: ' + SMS_PROVIDER + ')'));
 }
-module.exports = { server, statusStore, barberStore, familyStore, linksStore, normalizePhone, validPhone, feedFor, viewsFor, STATUS_TTL_MS, isOwnerPhone, isOwnerUser, isAdminBlocked,
-  normalizeFamilyCode, validFamilyCode, handleFamily, handleLinks, validHttpUrl,
+module.exports = { server, statusStore, barberStore, familyStore, linksStore, attendanceStore, normalizePhone, validPhone, feedFor, viewsFor, STATUS_TTL_MS, isOwnerPhone, isOwnerUser, isAdminBlocked,
+  normalizeFamilyCode, validFamilyCode, handleFamily, handleLinks, handleAttendance, israelParts, attPair, attReport, validHttpUrl,
   isPrivateIp, validatePreviewUrl, parseLinkPreview, sanitizeLink, extractUrlFromText, fetchLinkPreview,
   detectVideoType, mp4DurationMs, videoError, MAX_VIDEO_DURATION_MS, MAX_VIDEO_BYTES };
