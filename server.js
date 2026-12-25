@@ -1,8 +1,10 @@
-// שרת משולב — StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress + שעון נוכחות, Node בלי תלויות חיצוניות.
+// שרת משולב — StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress + שעון נוכחות + סוכן לקוחות + הזמנות שווארמה + מתכוני AI + הגבאי, Node בלי תלויות חיצוניות.
 // שירות אחד ב-Render: StatusOne בשורש (/auth/*, /statuses, /admin/*, /media/video),
 // תור לספר תחת /api/*, מיקום משפחתי תחת /family/*, קישורי AliExpress תחת /links/*,
-// שעון נוכחות תחת /attendance/* — בדיוק כמו בשרתים המקוריים, בלי לשנות את האפליקציות הקיימות.
-// אחסון נפרד לכל אפליקציה בתוך DATA_DIR: status/ (data.json + images + videos), barber/ (data.json), family/ (data.json), links/ (data.json), attendance/ (data.json).
+// שעון נוכחות תחת /attendance/*, סוכן לקוחות תחת /agent/*, הזמנות שווארמה תחת /shawarma/*,
+// מתכוני AI של "מתכונים של דוד" תחת /recipes/* (מפתח Gemini של דוד במשתנה סביבה בלבד),
+// הגבאי תחת /gabai/* (סנכרון נתוני בית כנסת לאפליקציית "הגבאי") — בדיוק כמו בשרתים המקוריים, בלי לשנות את האפליקציות הקיימות.
+// אחסון נפרד לכל אפליקציה בתוך DATA_DIR: status/ (data.json + images + videos), barber/ (data.json), family/ (data.json), links/ (data.json), attendance/ (data.json), agent/ (data.json), shawarma/ (data.json), recipes/ (data.json — ספירת מכסת AI יומית בלבד), gabai/ (data.json).
 'use strict';
 const http = require('http');
 const https = require('https');
@@ -24,6 +26,17 @@ const MAX_BODY_BARBER = 256 * 1024;      // תור לספר
 const MAX_BODY_FAMILY = 64 * 1024;       // מיקום משפחתי
 const MAX_BODY_LINKS = 64 * 1024;        // קישורי AliExpress
 const MAX_BODY_ATTENDANCE = 64 * 1024;   // שעון נוכחות
+const MAX_BODY_AGENT = 64 * 1024;        // סוכן לקוחות
+const MAX_BODY_SHAWARMA = 64 * 1024;     // הזמנות שווארמה
+const MAX_BODY_RECIPES = 64 * 1024;      // מתכוני AI
+const MAX_BODY_GABAI = 4 * 1024 * 1024;  // הגבאי: סנכרון מלא של כל נתוני בית הכנסת
+// מפתח ה־Gemini של דוד למתכוני AI — רק ממשתנה סביבה בשרת. אף פעם לא בקוד ולא ב־git.
+const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
+// ברירת מחדל Flash-Lite: במכסה החינמית (דצמבר 2026) מודלי Flash רגילים נותנים רק
+// כ־20 בקשות ביום לפרויקט, ו־Flash-Lite כ־500 ביום — וזו מכסה אחת לכל המשתמשים יחד.
+// דוד יכול להחליף מודל במשתנה הסביבה GEMINI_MODEL ב־Render, בלי לגעת בקוד.
+const GEMINI_MODEL = process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite';
+const RECIPES_DAILY_LIMIT = 5; // בקשות AI ביום לכל מכשיר במצב שרת
 const MAX_IMAGE_BYTES = 1.5 * 1024 * 1024;
 const MAX_VIDEO_DURATION_MS = 2 * 60 * 1000; // סרטון עד שתי דקות
 const MAX_VIDEO_BYTES = (parseInt(process.env.MAX_VIDEO_MB || '30', 10) || 30) * 1024 * 1024;
@@ -70,6 +83,14 @@ const linksStore = new JsonStore(path.join(DATA_DIR, 'links'),
   { members: [], links: [], raffles: [] }, []);
 const attendanceStore = new JsonStore(path.join(DATA_DIR, 'attendance'),
   { employees: [], clocks: [] }, []);
+const agentStore = new JsonStore(path.join(DATA_DIR, 'agent'),
+  { businesses: [], qas: [], leads: [], log: [] }, []);
+const shawarmaStore = new JsonStore(path.join(DATA_DIR, 'shawarma'),
+  { businesses: [], menu: [], orders: [] }, []);
+const recipesStore = new JsonStore(path.join(DATA_DIR, 'recipes'),
+  { usage: {} }, []);
+const gabaiStore = new JsonStore(path.join(DATA_DIR, 'gabai'),
+  { synagogues: [], data: {} }, []);
 
 // ---------- עזרים משותפים ----------
 const now = () => Date.now();
@@ -1524,6 +1545,1184 @@ async function handleAttendance(req, res, url) {
   }
 }
 
+// ============================================================
+// סוכן לקוחות (/agent) — סוכן שעונה ללקוחות מתוך שאלות ותשובות שהבעלים מגדיר
+// ============================================================
+// מודל פשוט, בלי AI חיצוני: הבעלים מגדיר שם עסק, טקסט מידע חופשי, ושאלות
+// ותשובות עם מילות מפתח. לקוח שואל בדף צ׳אט ציבורי (או בבדיקת השיחה
+// באפליקציה); השרת מחפש התאמה לפי מילות המפתח ומילים מהשאלה, ועונה.
+// אין התאמה — תשובת ברירת מחדל מנומסת עם המידע הכללי והצעה להשאיר פנייה.
+// כל שאלה נרשמת ביומן, ופניות (שם/טלפון/הודעה) נשמרות לבעלים.
+// בלי טוקנים ובלי SMS: קוד העסק הוא הסוד המשותף (מצב בדיקה).
+function agentBusinesses() {
+  if (!Array.isArray(agentStore.data.businesses)) agentStore.data.businesses = [];
+  return agentStore.data.businesses;
+}
+function agentQas() {
+  if (!Array.isArray(agentStore.data.qas)) agentStore.data.qas = [];
+  return agentStore.data.qas;
+}
+function agentLeads() {
+  if (!Array.isArray(agentStore.data.leads)) agentStore.data.leads = [];
+  return agentStore.data.leads;
+}
+function agentLog() {
+  if (!Array.isArray(agentStore.data.log)) agentStore.data.log = [];
+  return agentStore.data.log;
+}
+function agentBusiness(code) {
+  return agentBusinesses().find(b => b.businessCode === code) || null;
+}
+function agentQasOf(code) {
+  return agentQas().filter(q => q.businessCode === code);
+}
+// נרמול טקסט להתאמה: אותיות קטנות, בלי ניקוד, בלי סימני פיסוק, רווחים מאוחדים.
+function agentNorm(s) {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/[\u0591-\u05C7]/g, '')        // ניקוד וטעמים
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')     // סימני פיסוק -> רווח
+    .replace(/\s+/g, ' ')
+    .trim();
+}
+function agentKeywordsOf(qa) {
+  const raw = Array.isArray(qa.keywords) ? qa.keywords.join(',') : String(qa.keywords || '');
+  return raw.split(/[,\n;|]/).map(k => agentNorm(k)).filter(k => k.length >= 2);
+}
+// ניקוד התאמה בין הודעת לקוח לבין שאלה אחת שהוגדרה:
+// מילת מפתח שמופיעה בהודעה שווה את אורך המילה (מינימום 3);
+// מילה מהשאלה עצמה שמופיעה בהודעה שווה 2, ומילת מפתח שלמה ששווה להודעה בונוס.
+function agentScore(qa, normMsg, msgWords) {
+  let score = 0;
+  for (const kw of agentKeywordsOf(qa)) {
+    if (!kw) continue;
+    if (normMsg === kw) score += 30;
+    else if (normMsg.includes(kw)) score += Math.max(3, kw.length);
+  }
+  const qWords = new Set(agentNorm(qa.question).split(' ').filter(w => w.length >= 3));
+  for (const w of qWords) {
+    if (msgWords.has(w)) score += 2;
+  }
+  return score;
+}
+// מוצא את התשובה המתאימה ביותר להודעה, או null אם אין התאמה.
+function agentMatch(code, message) {
+  const normMsg = agentNorm(message);
+  if (!normMsg) return null;
+  const msgWords = new Set(normMsg.split(' ').filter(Boolean));
+  let best = null;
+  let bestScore = 0;
+  for (const qa of agentQasOf(code)) {
+    const s = agentScore(qa, normMsg, msgWords);
+    if (s > bestScore) { bestScore = s; best = qa; }
+  }
+  return bestScore > 0 ? best : null;
+}
+// תשובת ברירת המחדל כשאין התאמה: מנומסת, עם המידע הכללי על העסק אם הוגדר.
+function agentDefaultAnswer(biz) {
+  let a = 'תודה על הפנייה! לא מצאתי תשובה מדויקת לשאלה הזו.';
+  if (biz && biz.info) a += '\n\n' + biz.info;
+  a += '\n\nאפשר להשאיר כאן פנייה עם שם וטלפון, ו' + ((biz && biz.businessName) ? biz.businessName : 'העסק') + ' יחזור אליך בהקדם.';
+  return a;
+}
+function publicQa(q) {
+  return { id: q.id, question: q.question, keywords: Array.isArray(q.keywords) ? q.keywords.join(', ') : String(q.keywords || ''), answer: q.answer, createdAt: q.createdAt };
+}
+function publicLead(l) {
+  const parts = israelParts(l.ts);
+  return { id: l.id, name: l.name, phone: l.phone, message: l.message, ts: l.ts, date: parts.date, time: parts.time };
+}
+function escapeHtml(s) {
+  return String(s || '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&#39;');
+}
+// דף צ׳אט ציבורי פשוט בעברית — הלקוח פותח מקישור ומדבר עם הסוכן בלי להתקין כלום.
+function agentChatPage(biz, code) {
+  const name = escapeHtml(biz.businessName || 'העסק');
+  const info = escapeHtml(biz.info || '');
+  const codeJson = JSON.stringify(code);
+  const nameJson = JSON.stringify(biz.businessName || 'העסק');
+  return `<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${name} — שיחה עם הסוכן</title>
+<style>
+  body { font-family: sans-serif; margin: 0; background: #f2f5f2; color: #222; }
+  header { background: #1b7d3c; color: #fff; padding: 16px; text-align: center; }
+  header h1 { margin: 0; font-size: 24px; }
+  header p { margin: 6px 0 0; font-size: 15px; white-space: pre-wrap; }
+  #chat { padding: 12px; max-width: 640px; margin: 0 auto; }
+  .msg { max-width: 85%; padding: 10px 14px; border-radius: 14px; margin: 8px 0; font-size: 17px; white-space: pre-wrap; line-height: 1.45; }
+  .me { background: #d9f2e2; margin-inline-start: auto; }
+  .bot { background: #fff; border: 1px solid #ddd; margin-inline-end: auto; }
+  #bar { position: sticky; bottom: 0; background: #fff; border-top: 1px solid #ddd; padding: 10px; }
+  #bar .row { display: flex; gap: 8px; max-width: 640px; margin: 0 auto; }
+  #text { flex: 1; font-size: 17px; padding: 12px; border: 1px solid #bbb; border-radius: 10px; }
+  button { font-size: 17px; padding: 12px 16px; border: 0; border-radius: 10px; background: #1b7d3c; color: #fff; cursor: pointer; }
+  #leadBtn { width: 100%; margin-top: 8px; background: #455a64; }
+  #leadForm { display: none; max-width: 640px; margin: 8px auto 0; }
+  #leadForm input, #leadForm textarea { width: 100%; box-sizing: border-box; font-size: 17px; padding: 10px; margin: 4px 0; border: 1px solid #bbb; border-radius: 10px; }
+</style>
+</head>
+<body>
+<header><h1>${name}</h1>${info ? '<p>' + info + '</p>' : ''}</header>
+<div id="chat"></div>
+<div id="bar">
+  <div class="row">
+    <input id="text" type="text" placeholder="כתבו שאלה…" autocomplete="off">
+    <button id="send">שלח</button>
+  </div>
+  <div style="max-width:640px;margin:0 auto;">
+    <button id="leadBtn">📩 השאר פנייה</button>
+    <div id="leadForm">
+      <input id="lName" type="text" placeholder="שם">
+      <input id="lPhone" type="tel" placeholder="טלפון">
+      <textarea id="lMsg" rows="2" placeholder="מה תרצו לבקש?"></textarea>
+      <button id="leadSend" style="width:100%;">שלח פנייה</button>
+    </div>
+  </div>
+</div>
+<script>
+var CODE = ${codeJson};
+var BNAME = ${nameJson};
+var chat = document.getElementById('chat');
+function add(text, cls) {
+  var d = document.createElement('div');
+  d.className = 'msg ' + cls;
+  d.textContent = text;
+  chat.appendChild(d);
+  window.scrollTo(0, document.body.scrollHeight);
+}
+add('שלום! אני הסוכן של ' + BNAME + '. אפשר לשאול אותי על העסק, או להשאיר פנייה ונחזור אליכם.', 'bot');
+async function ask() {
+  var input = document.getElementById('text');
+  var msg = input.value.trim();
+  if (!msg) return;
+  input.value = '';
+  add(msg, 'me');
+  try {
+    var r = await fetch('/agent/ask', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ businessCode: CODE, message: msg }) });
+    var j = await r.json();
+    add(j.answer || j.error || 'אירעה שגיאה, נסו שוב.', 'bot');
+  } catch (e) { add('אין חיבור לשרת, נסו שוב בעוד רגע.', 'bot'); }
+}
+document.getElementById('send').addEventListener('click', ask);
+document.getElementById('text').addEventListener('keydown', function (e) { if (e.key === 'Enter') ask(); });
+document.getElementById('leadBtn').addEventListener('click', function () {
+  var f = document.getElementById('leadForm');
+  f.style.display = f.style.display === 'block' ? 'none' : 'block';
+});
+document.getElementById('leadSend').addEventListener('click', async function () {
+  var name = document.getElementById('lName').value.trim();
+  var phone = document.getElementById('lPhone').value.trim();
+  var message = document.getElementById('lMsg').value.trim();
+  if (!name || !phone || !message) { alert('צריך למלא שם, טלפון והודעה'); return; }
+  try {
+    var r = await fetch('/agent/lead', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ businessCode: CODE, name: name, phone: phone, message: message }) });
+    var j = await r.json();
+    if (r.ok) { add('הפנייה נשלחה, תודה! נחזור אליכם בהקדם.', 'bot'); document.getElementById('leadForm').style.display = 'none'; }
+    else add(j.error || 'השליחה נכשלה, נסו שוב.', 'bot');
+  } catch (e) { add('אין חיבור לשרת, נסו שוב בעוד רגע.', 'bot'); }
+});
+</script>
+</body>
+</html>`;
+}
+
+async function handleAgent(req, res, url) {
+  const p = url.pathname;
+  try {
+    if (req.method === 'GET' && p === '/agent/health') {
+      return sendJson(res, 200, { ok: true, agent: 'ok' });
+    }
+
+    if (req.method === 'GET' && p === '/agent/chat') {
+      const code = normalizeBusinessCode(url.searchParams.get('code'));
+      const biz = validBusinessCode(code) ? agentBusiness(code) : null;
+      if (!biz) {
+        res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end('<!DOCTYPE html><html lang="he" dir="rtl"><head><meta charset="utf-8"><title>לא נמצא</title></head><body style="font-family:sans-serif;text-align:center;padding:40px;"><h1>העסק לא נמצא</h1><p>בדקו שהקישור נכון ומלא.</p></body></html>');
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(agentChatPage(biz, code));
+    }
+
+    if (req.method === 'POST' && p === '/agent/config') {
+      const body = await readBody(req, MAX_BODY_AGENT);
+      const code = normalizeBusinessCode(body.businessCode);
+      const businessName = cleanText(body.businessName, 80);
+      const info = cleanText(body.info, 1500);
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין (2 עד 24 תווים)' });
+      if (!businessName) return sendJson(res, 400, { error: 'צריך שם עסק' });
+      if (rateLimited('agent:config:' + code, 30, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי בקשות, נסה שוב מאוחר יותר' });
+      let biz = agentBusiness(code);
+      if (!biz) {
+        biz = { businessCode: code, businessName, info, createdAt: now(), updatedAt: now() };
+        agentBusinesses().push(biz);
+      } else {
+        biz.businessName = businessName; biz.info = info; biz.updatedAt = now();
+      }
+      agentStore.save();
+      return sendJson(res, 200, { ok: true, config: { businessCode: biz.businessCode, businessName: biz.businessName, info: biz.info } });
+    }
+
+    if (req.method === 'GET' && p === '/agent/config') {
+      const code = normalizeBusinessCode(url.searchParams.get('code'));
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין' });
+      const biz = agentBusiness(code);
+      if (!biz) return sendJson(res, 404, { error: 'העסק לא נמצא' });
+      return sendJson(res, 200, { ok: true, config: { businessCode: biz.businessCode, businessName: biz.businessName, info: biz.info } });
+    }
+
+    if (req.method === 'POST' && p === '/agent/qa') {
+      const body = await readBody(req, MAX_BODY_AGENT);
+      const code = normalizeBusinessCode(body.businessCode);
+      const question = cleanText(body.question, 200);
+      const keywords = cleanText(body.keywords, 300);
+      const answer = cleanText(body.answer, 1500);
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין (2 עד 24 תווים)' });
+      if (!agentBusiness(code)) return sendJson(res, 404, { error: 'העסק לא הוגדר עדיין. צריך לשמור קודם את הגדרות העסק.' });
+      if (!question) return sendJson(res, 400, { error: 'צריך שאלה' });
+      if (!answer) return sendJson(res, 400, { error: 'צריך תשובה' });
+      if (rateLimited('agent:qa:' + code, 200, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי בקשות, נסה שוב מאוחר יותר' });
+      const qa = { id: uid(), businessCode: code, question, keywords: keywords ? keywords.split(',').map(k => k.trim()).filter(Boolean) : [], answer, createdAt: now() };
+      agentQas().push(qa);
+      agentStore.save();
+      return sendJson(res, 201, { ok: true, qa: publicQa(qa) });
+    }
+
+    if (req.method === 'GET' && p === '/agent/qa') {
+      const code = normalizeBusinessCode(url.searchParams.get('code'));
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין' });
+      return sendJson(res, 200, { ok: true, qas: agentQasOf(code).map(publicQa) });
+    }
+
+    if (req.method === 'POST' && p === '/agent/qa/delete') {
+      const body = await readBody(req, MAX_BODY_AGENT);
+      const code = normalizeBusinessCode(body.businessCode);
+      const id = cleanText(body.id, 64);
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין' });
+      const before = agentQas().length;
+      agentStore.data.qas = agentQas().filter(q => !(q.businessCode === code && q.id === id));
+      if (agentStore.data.qas.length === before) return sendJson(res, 404, { error: 'השאלה לא נמצאה' });
+      agentStore.save();
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (req.method === 'POST' && p === '/agent/ask') {
+      const body = await readBody(req, MAX_BODY_AGENT);
+      const code = normalizeBusinessCode(body.businessCode);
+      const message = cleanText(body.message, 500);
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין' });
+      const biz = agentBusiness(code);
+      if (!biz) return sendJson(res, 404, { error: 'העסק לא נמצא' });
+      if (!message) return sendJson(res, 400, { error: 'צריך לכתוב שאלה' });
+      if (rateLimited('agent:ask:' + code, 300, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי שאלות, נסו שוב מאוחר יותר' });
+      const match = agentMatch(code, message);
+      const answer = match ? match.answer : agentDefaultAnswer(biz);
+      const log = agentLog();
+      log.push({ id: uid(), businessCode: code, message, answer, matched: !!match, matchedQaId: match ? match.id : null, ts: now() });
+      if (log.length > 2000) agentStore.data.log = log.slice(log.length - 2000);
+      agentStore.save();
+      return sendJson(res, 200, { ok: true, answer, matched: !!match });
+    }
+
+    if (req.method === 'POST' && p === '/agent/lead') {
+      const body = await readBody(req, MAX_BODY_AGENT);
+      const code = normalizeBusinessCode(body.businessCode);
+      const name = cleanText(body.name, 60);
+      const phone = normalizePhone(body.phone);
+      const message = cleanText(body.message, 1000);
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין' });
+      if (!agentBusiness(code)) return sendJson(res, 404, { error: 'העסק לא נמצא' });
+      if (!name) return sendJson(res, 400, { error: 'צריך שם' });
+      if (!validPhone(phone)) return sendJson(res, 400, { error: 'מספר טלפון לא תקין' });
+      if (!message) return sendJson(res, 400, { error: 'צריך הודעה' });
+      if (rateLimited('agent:lead:' + code + ':' + phone, 30, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי פניות, נסה שוב מאוחר יותר' });
+      const lead = { id: uid(), businessCode: code, name, phone, message, ts: now() };
+      agentLeads().push(lead);
+      agentStore.save();
+      return sendJson(res, 201, { ok: true, lead: publicLead(lead) });
+    }
+
+    if (req.method === 'GET' && p === '/agent/leads') {
+      const code = normalizeBusinessCode(url.searchParams.get('code'));
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין' });
+      const leads = agentLeads().filter(l => l.businessCode === code)
+        .slice().sort((a, b) => b.ts - a.ts).map(publicLead);
+      return sendJson(res, 200, { ok: true, leads, count: leads.length });
+    }
+
+    if (req.method === 'GET' && p === '/agent/log') {
+      const code = normalizeBusinessCode(url.searchParams.get('code'));
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין' });
+      const entries = agentLog().filter(l => l.businessCode === code)
+        .slice().sort((a, b) => b.ts - a.ts).slice(0, 100)
+        .map(l => { const parts = israelParts(l.ts); return { id: l.id, message: l.message, answer: l.answer, matched: !!l.matched, ts: l.ts, date: parts.date, time: parts.time }; });
+      return sendJson(res, 200, { ok: true, log: entries, count: entries.length });
+    }
+
+    return sendJson(res, 404, { error: 'לא נמצא' });
+  } catch (e) {
+    if (e.message === 'too_large') return sendJson(res, 413, { error: 'הבקשה גדולה מדי' });
+    if (e.message === 'bad_json') return sendJson(res, 400, { error: 'בקשה לא תקינה' });
+    console.error(e);
+    return sendJson(res, 500, { error: 'שגיאת שרת' });
+  }
+}
+
+// ============================================================
+// הזמנות שווארמה (/shawarma) — חנות הזמנות קטנה לעסק שמוכר מהבית
+// ============================================================
+// הבעלים מגדיר עסק (שם, טלפון, מתג פתוח/סגור) ותפריט (שם, מחיר, תיאור,
+// זמין). לקוח מזמין מדף הזמנה ציבורי או מהאפליקציה: בוחר פריטים וכמויות,
+// שם וטלפון, איסוף עצמי או משלוח עם כתובת, והערה. הסכום מחושב תמיד בשרת
+// מתוך התפריט — מחיר שמגיע מהלקוח מתעלמים ממנו. לכל הזמנה מספר רץ לכל
+// עסק וסטטוס: חדש / בהכנה / מוכן / נמסר / בוטל. עסק סגור לא מקבל הזמנות.
+// בלי טוקנים ובלי SMS: קוד העסק הוא הסוד המשותף (מצב בדיקה).
+const SHAWARMA_STATUSES = ['חדש', 'בהכנה', 'מוכן', 'נמסר', 'בוטל'];
+const SHAWARMA_DEFAULT_MENU = [
+  { name: 'שווארמה בפיתה', price: 35, desc: 'שווארמה עסיסית בפיתה עם סלטים ורטבים' },
+  { name: 'שווארמה בלאפה', price: 45, desc: 'שווארמה בלאפה גדולה עם סלטים ורטבים' },
+  { name: 'תוספת צ׳יפס', price: 10, desc: 'צ׳יפס חם ופריך' },
+  { name: 'שתייה', price: 8, desc: 'פחית שתייה קרה' }
+];
+function shBusinesses() {
+  if (!Array.isArray(shawarmaStore.data.businesses)) shawarmaStore.data.businesses = [];
+  return shawarmaStore.data.businesses;
+}
+function shMenuAll() {
+  if (!Array.isArray(shawarmaStore.data.menu)) shawarmaStore.data.menu = [];
+  return shawarmaStore.data.menu;
+}
+function shOrdersAll() {
+  if (!Array.isArray(shawarmaStore.data.orders)) shawarmaStore.data.orders = [];
+  return shawarmaStore.data.orders;
+}
+function shBusiness(code) {
+  return shBusinesses().find(b => b.businessCode === code) || null;
+}
+function shMenuOf(code) {
+  return shMenuAll().filter(m => m.businessCode === code);
+}
+function publicShConfig(b) {
+  return { businessCode: b.businessCode, businessName: b.businessName, phone: b.phone, open: !!b.open };
+}
+function publicShMenuItem(m) {
+  return { id: m.id, name: m.name, price: m.price, desc: m.desc || '', available: m.available !== false };
+}
+function publicShOrder(o) {
+  const parts = israelParts(o.ts);
+  return {
+    id: o.id, number: o.number, businessCode: o.businessCode,
+    customerName: o.customerName, customerPhone: o.customerPhone,
+    items: o.items, total: o.total,
+    delivery: o.delivery, address: o.address || '', note: o.note || '',
+    status: o.status, ts: o.ts, date: parts.date, time: parts.time
+  };
+}
+// זורע את תפריט ברירת המחדל פעם אחת לכל עסק (כשנוצר, או כשהתפריט ריק ועוד לא נזרע).
+function shSeedMenu(biz) {
+  if (biz.menuSeeded) return;
+  if (shMenuOf(biz.businessCode).length === 0) {
+    for (const d of SHAWARMA_DEFAULT_MENU) {
+      shMenuAll().push({ id: uid(), businessCode: biz.businessCode, name: d.name, price: d.price, desc: d.desc, available: true, createdAt: now() });
+    }
+  }
+  biz.menuSeeded = true;
+}
+// סכום הזמנה מחושב בשרת בלבד, מתוך התפריט של העסק. מחזיר {items,total} או {error}.
+function shPriceOrder(code, rawItems) {
+  if (!Array.isArray(rawItems) || rawItems.length === 0) return { error: 'צריך לבחור לפחות פריט אחד' };
+  const menu = shMenuOf(code);
+  const items = [];
+  let total = 0;
+  for (const raw of rawItems) {
+    const name = cleanText(raw && raw.name, 80);
+    const qty = Math.floor(Number(raw && raw.qty));
+    const item = menu.find(m => m.name === name);
+    if (!item) return { error: 'פריט לא נמצא בתפריט: ' + name };
+    if (item.available === false) return { error: 'הפריט לא זמין כרגע: ' + name };
+    if (!qty || qty < 1 || qty > 50) return { error: 'כמות לא תקינה לפריט: ' + name };
+    items.push({ name: item.name, qty, price: item.price });
+    total += item.price * qty;
+  }
+  return { items, total };
+}
+// דף הזמנה ציבורי בעברית — הלקוח פותח מקישור ומזמין בלי להתקין כלום.
+function shOrderPage(biz, code) {
+  const name = escapeHtml(biz.businessName || 'שווארמה בפיתה');
+  const codeJson = JSON.stringify(code);
+  const nameJson = JSON.stringify(biz.businessName || 'שווארמה בפיתה');
+  return `<!DOCTYPE html>
+<html lang="he" dir="rtl">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${name} — הזמנה</title>
+<style>
+  body { font-family: sans-serif; margin: 0; background: #fdf6ec; color: #222; }
+  header { background: #b3541e; color: #fff; padding: 18px; text-align: center; }
+  header h1 { margin: 0; font-size: 26px; }
+  main { padding: 14px; max-width: 640px; margin: 0 auto; }
+  .closed { background: #f8d7da; border: 1px solid #d33; color: #721c24; border-radius: 12px; padding: 16px; text-align: center; font-size: 19px; margin-bottom: 12px; }
+  .item { background: #fff; border: 1px solid #e5d5c0; border-radius: 12px; padding: 12px; margin: 10px 0; display: flex; align-items: center; gap: 10px; }
+  .item .info { flex: 1; }
+  .item .nm { font-size: 19px; font-weight: bold; }
+  .item .ds { font-size: 14px; color: #666; }
+  .item .pr { font-size: 18px; color: #b3541e; font-weight: bold; white-space: nowrap; }
+  .qty { display: flex; align-items: center; gap: 8px; }
+  .qty button { width: 42px; height: 42px; font-size: 22px; border: 0; border-radius: 10px; background: #b3541e; color: #fff; cursor: pointer; }
+  .qty .n { font-size: 20px; min-width: 26px; text-align: center; font-weight: bold; }
+  .off { opacity: .45; }
+  #total { font-size: 21px; font-weight: bold; text-align: center; margin: 14px 0; }
+  label { display: block; font-size: 16px; margin: 10px 0 4px; }
+  input, textarea, select { width: 100%; box-sizing: border-box; font-size: 17px; padding: 11px; border: 1px solid #bbb; border-radius: 10px; }
+  #send { width: 100%; font-size: 20px; padding: 15px; border: 0; border-radius: 12px; background: #1b7d3c; color: #fff; cursor: pointer; margin-top: 14px; }
+  #send:disabled { background: #999; }
+  #done { display: none; background: #d9f2e2; border: 1px solid #1b7d3c; border-radius: 12px; padding: 16px; text-align: center; font-size: 19px; margin-top: 14px; }
+  .err { color: #b3261e; text-align: center; font-size: 16px; min-height: 20px; }
+</style>
+</head>
+<body>
+<header><h1>🌯 ${name}</h1></header>
+<main>
+  <div id="closedBox" class="closed" style="display:none;">סגור כרגע — לא ניתן להזמין. נסו שוב מאוחר יותר 🙏</div>
+  <div id="menu"></div>
+  <div id="total">סכום: ₪0</div>
+  <div id="form">
+    <label>שם</label>
+    <input id="cName" type="text" placeholder="השם שלכם">
+    <label>טלפון</label>
+    <input id="cPhone" type="tel" placeholder="05x-xxxxxxx">
+    <label>איך מקבלים?</label>
+    <select id="cDelivery">
+      <option value="pickup">איסוף עצמי</option>
+      <option value="delivery">משלוח</option>
+    </select>
+    <div id="addrBox" style="display:none;">
+      <label>כתובת למשלוח</label>
+      <input id="cAddr" type="text" placeholder="רחוב, מספר בית, עיר">
+    </div>
+    <label>הערה (לא חובה)</label>
+    <textarea id="cNote" rows="2" placeholder="למשל: בלי חריף"></textarea>
+    <button id="send">שלח הזמנה ✅</button>
+    <div class="err" id="err"></div>
+  </div>
+  <div id="done"></div>
+</main>
+<script>
+var CODE = ${codeJson};
+var BNAME = ${nameJson};
+var MENU = [];
+var cart = {}; // id -> qty
+function money(n) { return '₪' + n; }
+function renderMenu() {
+  var box = document.getElementById('menu');
+  box.innerHTML = '';
+  MENU.forEach(function (m) {
+    var q = cart[m.id] || 0;
+    var div = document.createElement('div');
+    div.className = 'item' + (m.available ? '' : ' off');
+    var html = '<div class="info"><div class="nm">' + esc(m.name) + '</div>'
+      + (m.desc ? '<div class="ds">' + esc(m.desc) + '</div>' : '')
+      + (m.available ? '' : '<div class="ds">לא זמין כרגע</div>') + '</div>'
+      + '<div class="pr">' + money(m.price) + '</div>';
+    if (m.available) {
+      html += '<div class="qty"><button data-act="minus" data-id="' + m.id + '">−</button>'
+        + '<span class="n">' + q + '</span>'
+        + '<button data-act="plus" data-id="' + m.id + '">+</button></div>';
+    }
+    div.innerHTML = html;
+    box.appendChild(div);
+  });
+  renderTotal();
+}
+function esc(s) { var d = document.createElement('div'); d.textContent = s || ''; return d.innerHTML; }
+function renderTotal() {
+  var t = 0;
+  MENU.forEach(function (m) { t += (cart[m.id] || 0) * m.price; });
+  document.getElementById('total').textContent = 'סכום: ' + money(t);
+}
+document.getElementById('menu').addEventListener('click', function (e) {
+  var b = e.target.closest('button'); if (!b) return;
+  var id = b.getAttribute('data-id');
+  var q = cart[id] || 0;
+  if (b.getAttribute('data-act') === 'plus') q = Math.min(50, q + 1);
+  else q = Math.max(0, q - 1);
+  if (q === 0) delete cart[id]; else cart[id] = q;
+  renderMenu();
+});
+document.getElementById('cDelivery').addEventListener('change', function () {
+  document.getElementById('addrBox').style.display = this.value === 'delivery' ? 'block' : 'none';
+});
+async function load() {
+  try {
+    var rc = await fetch('/shawarma/config?code=' + encodeURIComponent(CODE));
+    var jc = await rc.json();
+    if (!rc.ok) { document.getElementById('err').textContent = jc.error || 'העסק לא נמצא'; return; }
+    var rm = await fetch('/shawarma/menu?code=' + encodeURIComponent(CODE));
+    var jm = await rm.json();
+    MENU = jm.menu || [];
+    if (!jc.config.open) {
+      document.getElementById('closedBox').style.display = 'block';
+      document.getElementById('send').disabled = true;
+    }
+    renderMenu();
+  } catch (e) { document.getElementById('err').textContent = 'אין חיבור לשרת, נסו שוב בעוד רגע.'; }
+}
+document.getElementById('send').addEventListener('click', async function () {
+  var err = document.getElementById('err');
+  err.textContent = '';
+  var items = [];
+  MENU.forEach(function (m) { var q = cart[m.id] || 0; if (q > 0) items.push({ name: m.name, qty: q }); });
+  var name = document.getElementById('cName').value.trim();
+  var phone = document.getElementById('cPhone').value.trim();
+  var delivery = document.getElementById('cDelivery').value;
+  var address = document.getElementById('cAddr').value.trim();
+  var note = document.getElementById('cNote').value.trim();
+  if (items.length === 0) { err.textContent = 'בחרו לפחות פריט אחד'; return; }
+  if (!name) { err.textContent = 'צריך שם'; return; }
+  if (!phone) { err.textContent = 'צריך טלפון'; return; }
+  if (delivery === 'delivery' && !address) { err.textContent = 'צריך כתובת למשלוח'; return; }
+  var btn = document.getElementById('send');
+  btn.disabled = true;
+  try {
+    var r = await fetch('/shawarma/order', { method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ businessCode: CODE, customerName: name, customerPhone: phone, items: items, delivery: delivery, address: address, note: note }) });
+    var j = await r.json();
+    if (!r.ok) { err.textContent = j.error || 'ההזמנה נכשלה'; btn.disabled = false; return; }
+    var done = document.getElementById('done');
+    done.style.display = 'block';
+    done.innerHTML = '✅ ההזמנה התקבלה אצל ' + esc(BNAME) + '!<br>מספר הזמנה: <b>' + j.order.number + '</b><br>סכום: ' + money(j.order.total) + '<br>נעדכן אתכם כשהיא מוכנה 🌯';
+    document.getElementById('form').style.display = 'none';
+    window.scrollTo(0, document.body.scrollHeight);
+  } catch (e) { err.textContent = 'אין חיבור לשרת, נסו שוב.'; btn.disabled = false; }
+});
+load();
+</script>
+</body>
+</html>`;
+}
+
+async function handleShawarma(req, res, url) {
+  const p = url.pathname;
+  try {
+    if (req.method === 'GET' && p === '/shawarma/health') {
+      return sendJson(res, 200, { ok: true, shawarma: 'ok' });
+    }
+
+    if (req.method === 'GET' && p === '/shawarma/order') {
+      const code = normalizeBusinessCode(url.searchParams.get('code'));
+      const biz = validBusinessCode(code) ? shBusiness(code) : null;
+      if (!biz) {
+        res.writeHead(404, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end('<!DOCTYPE html><html lang="he" dir="rtl"><head><meta charset="utf-8"><title>לא נמצא</title></head><body style="font-family:sans-serif;text-align:center;padding:40px;"><h1>העסק לא נמצא</h1><p>בדקו שהקישור נכון ומלא.</p></body></html>');
+      }
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(shOrderPage(biz, code));
+    }
+
+    if (req.method === 'POST' && p === '/shawarma/config') {
+      const body = await readBody(req, MAX_BODY_SHAWARMA);
+      const code = normalizeBusinessCode(body.businessCode);
+      const businessName = cleanText(body.businessName, 80);
+      const phone = normalizePhone(body.phone);
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין (2 עד 24 תווים)' });
+      if (!businessName) return sendJson(res, 400, { error: 'צריך שם עסק' });
+      if (body.phone && !validPhone(phone)) return sendJson(res, 400, { error: 'מספר טלפון לא תקין' });
+      if (rateLimited('shawarma:config:' + code, 30, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי בקשות, נסה שוב מאוחר יותר' });
+      let biz = shBusiness(code);
+      if (!biz) {
+        biz = { businessCode: code, businessName, phone: validPhone(phone) ? phone : '', open: body.open !== false, orderSeq: 0, menuSeeded: false, createdAt: now(), updatedAt: now() };
+        shBusinesses().push(biz);
+      } else {
+        biz.businessName = businessName;
+        if (validPhone(phone)) biz.phone = phone;
+        if (typeof body.open === 'boolean') biz.open = body.open;
+        biz.updatedAt = now();
+      }
+      shSeedMenu(biz);
+      shawarmaStore.save();
+      return sendJson(res, 200, { ok: true, config: publicShConfig(biz) });
+    }
+
+    if (req.method === 'GET' && p === '/shawarma/config') {
+      const code = normalizeBusinessCode(url.searchParams.get('code'));
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין' });
+      const biz = shBusiness(code);
+      if (!biz) return sendJson(res, 404, { error: 'העסק לא נמצא' });
+      return sendJson(res, 200, { ok: true, config: publicShConfig(biz) });
+    }
+
+    if (req.method === 'POST' && p === '/shawarma/menu') {
+      const body = await readBody(req, MAX_BODY_SHAWARMA);
+      const code = normalizeBusinessCode(body.businessCode);
+      const name = cleanText(body.name, 80);
+      const price = Number(body.price);
+      const desc = cleanText(body.desc, 300);
+      const available = body.available !== false;
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין (2 עד 24 תווים)' });
+      const biz = shBusiness(code);
+      if (!biz) return sendJson(res, 404, { error: 'העסק לא הוגדר עדיין. צריך לשמור קודם את הגדרות העסק.' });
+      if (!name) return sendJson(res, 400, { error: 'צריך שם פריט' });
+      if (!Number.isFinite(price) || price < 0 || price > 100000) return sendJson(res, 400, { error: 'מחיר לא תקין' });
+      if (rateLimited('shawarma:menu:' + code, 300, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי בקשות, נסה שוב מאוחר יותר' });
+      const id = cleanText(body.id, 64);
+      let item = id ? shMenuOf(code).find(m => m.id === id) : null;
+      if (item) {
+        item.name = name; item.price = price; item.desc = desc; item.available = available; item.updatedAt = now();
+      } else {
+        item = { id: uid(), businessCode: code, name, price, desc, available, createdAt: now() };
+        shMenuAll().push(item);
+      }
+      biz.menuSeeded = true;
+      shawarmaStore.save();
+      return sendJson(res, 201, { ok: true, item: publicShMenuItem(item) });
+    }
+
+    if (req.method === 'GET' && p === '/shawarma/menu') {
+      const code = normalizeBusinessCode(url.searchParams.get('code'));
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין' });
+      const biz = shBusiness(code);
+      if (!biz) return sendJson(res, 404, { error: 'העסק לא נמצא' });
+      shSeedMenu(biz);
+      shawarmaStore.save();
+      return sendJson(res, 200, { ok: true, menu: shMenuOf(code).map(publicShMenuItem) });
+    }
+
+    if (req.method === 'POST' && p === '/shawarma/menu/delete') {
+      const body = await readBody(req, MAX_BODY_SHAWARMA);
+      const code = normalizeBusinessCode(body.businessCode);
+      const id = cleanText(body.id, 64);
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין' });
+      const before = shMenuAll().length;
+      shawarmaStore.data.menu = shMenuAll().filter(m => !(m.businessCode === code && m.id === id));
+      if (shawarmaStore.data.menu.length === before) return sendJson(res, 404, { error: 'הפריט לא נמצא' });
+      const biz = shBusiness(code);
+      if (biz) biz.menuSeeded = true;
+      shawarmaStore.save();
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (req.method === 'POST' && p === '/shawarma/order') {
+      const body = await readBody(req, MAX_BODY_SHAWARMA);
+      const code = normalizeBusinessCode(body.businessCode);
+      const customerName = cleanText(body.customerName, 60);
+      const customerPhone = normalizePhone(body.customerPhone);
+      const delivery = body.delivery === 'delivery' ? 'delivery' : 'pickup';
+      const address = cleanText(body.address, 300);
+      const note = cleanText(body.note, 500);
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין' });
+      const biz = shBusiness(code);
+      if (!biz) return sendJson(res, 404, { error: 'העסק לא נמצא' });
+      if (!biz.open) return sendJson(res, 403, { error: 'העסק סגור כרגע ולא מקבל הזמנות' });
+      if (!customerName) return sendJson(res, 400, { error: 'צריך שם' });
+      if (!validPhone(customerPhone)) return sendJson(res, 400, { error: 'מספר טלפון לא תקין' });
+      if (delivery === 'delivery' && !address) return sendJson(res, 400, { error: 'צריך כתובת למשלוח' });
+      if (rateLimited('shawarma:order:' + code + ':' + customerPhone, 60, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי הזמנות, נסה שוב מאוחר יותר' });
+      shSeedMenu(biz);
+      const priced = shPriceOrder(code, body.items);
+      if (priced.error) return sendJson(res, 400, { error: priced.error });
+      biz.orderSeq = (biz.orderSeq || 0) + 1;
+      const order = {
+        id: uid(), number: biz.orderSeq, businessCode: code,
+        customerName, customerPhone,
+        items: priced.items, total: priced.total,
+        delivery, address: delivery === 'delivery' ? address : '', note,
+        status: 'חדש', ts: now()
+      };
+      shOrdersAll().push(order);
+      shawarmaStore.save();
+      return sendJson(res, 201, { ok: true, order: publicShOrder(order) });
+    }
+
+    if (req.method === 'GET' && p === '/shawarma/orders') {
+      const code = normalizeBusinessCode(url.searchParams.get('code'));
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין' });
+      if (!shBusiness(code)) return sendJson(res, 404, { error: 'העסק לא נמצא' });
+      const date = cleanText(url.searchParams.get('date'), 10) || todayIsrael();
+      const orders = shOrdersAll().filter(o => o.businessCode === code && israelParts(o.ts).date === date)
+        .slice().sort((a, b) => b.ts - a.ts).map(publicShOrder);
+      return sendJson(res, 200, { ok: true, orders, count: orders.length, date });
+    }
+
+    if (req.method === 'POST' && p === '/shawarma/status') {
+      const body = await readBody(req, MAX_BODY_SHAWARMA);
+      const code = normalizeBusinessCode(body.businessCode);
+      const orderId = cleanText(body.orderId, 64);
+      const status = cleanText(body.status, 20);
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין' });
+      if (!SHAWARMA_STATUSES.includes(status)) return sendJson(res, 400, { error: 'סטטוס לא תקין' });
+      const order = shOrdersAll().find(o => o.businessCode === code && o.id === orderId);
+      if (!order) return sendJson(res, 404, { error: 'ההזמנה לא נמצאה' });
+      order.status = status;
+      order.statusTs = now();
+      shawarmaStore.save();
+      return sendJson(res, 200, { ok: true, order: publicShOrder(order) });
+    }
+
+    if (req.method === 'GET' && p === '/shawarma/myorders') {
+      const code = normalizeBusinessCode(url.searchParams.get('code'));
+      const phone = normalizePhone(url.searchParams.get('phone'));
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין' });
+      if (!validPhone(phone)) return sendJson(res, 400, { error: 'מספר טלפון לא תקין' });
+      const orders = shOrdersAll().filter(o => o.businessCode === code && o.customerPhone === phone)
+        .slice().sort((a, b) => b.ts - a.ts).slice(0, 50).map(publicShOrder);
+      return sendJson(res, 200, { ok: true, orders, count: orders.length });
+    }
+
+    return sendJson(res, 404, { error: 'לא נמצא' });
+  } catch (e) {
+    if (e.message === 'too_large') return sendJson(res, 413, { error: 'הבקשה גדולה מדי' });
+    if (e.message === 'bad_json') return sendJson(res, 400, { error: 'בקשה לא תקינה' });
+    console.error(e);
+    return sendJson(res, 500, { error: 'שגיאת שרת' });
+  }
+}
+
+// ============================================================
+// מתכוני AI דרך השרת (/recipes) — ל"מתכונים של דוד" v1.4+
+// האפליקציה שולחת {deviceId, prompt}; השרת קורא ל־Gemini עם המפתח של דוד
+// (GEMINI_API_KEY בסביבה בלבד) ומחזיר את תשובת Gemini כמות שהיא, עטופה במצב
+// המכסה — בדיוק הפורמט שהאפליקציה כבר יודעת לקרוא במצב מפתח אישי.
+// מכסה: עד RECIPES_DAILY_LIMIT בקשות ביום לכל deviceId, מתאפסת בחצות ישראל.
+// ============================================================
+function recipesUsageAll() {
+  if (!recipesStore.data.usage || typeof recipesStore.data.usage !== 'object') recipesStore.data.usage = {};
+  return recipesStore.data.usage;
+}
+function recipesUsedToday(deviceId) {
+  const rec = recipesUsageAll()[deviceId];
+  return rec && rec.date === todayIsrael() ? (rec.count | 0) : 0;
+}
+function recipesAdjustUsage(deviceId, delta) {
+  const all = recipesUsageAll();
+  const today = todayIsrael();
+  let rec = all[deviceId];
+  if (!rec || rec.date !== today) { rec = { date: today, count: 0 }; all[deviceId] = rec; }
+  rec.count = Math.max(0, (rec.count | 0) + delta);
+  recipesStore.save();
+  return rec.count;
+}
+// אותו נוסח הנחיה ואותו גוף בקשה כמו באפליקציה (GeminiLogic), כדי שהתוצאה תהיה זהה.
+function recipesPromptText(userRequest) {
+  return 'צור מתכון אחד מלא בעברית לפי הבקשה הבאה: ' + userRequest + '\n'
+    + 'המתכון חייב להיות מעשי ומדויק, עם כמויות ברורות בגרמים/כוסות/כפות. '
+    + 'אם הבקשה כוללת מרכיבים שיש בבית, השתמש בעיקר בהם. '
+    + 'אם הבקשה אינה קשורה לאוכל, החזר מתכון פשוט וטעים בכל זאת. '
+    + 'החזר רק JSON לפי הסכמה: title (שם המתכון), time (זמן הכנה, למשל "כ־40 דקות"), '
+    + 'servings (כמות, למשל "8 מנות"), ingredients (מערך, מרכיב אחד בכל פריט, עם כמות), '
+    + 'steps (מערך, שלב אחד בכל פריט, לפי הסדר, בלי מספור).';
+}
+function recipesGeminiBody(userRequest) {
+  const schema = {
+    type: 'object',
+    properties: {
+      title: { type: 'string' },
+      time: { type: 'string' },
+      servings: { type: 'string' },
+      ingredients: { type: 'array', items: { type: 'string' } },
+      steps: { type: 'array', items: { type: 'string' } }
+    },
+    required: ['title', 'time', 'servings', 'ingredients', 'steps']
+  };
+  return {
+    contents: [{ role: 'user', parts: [{ text: recipesPromptText(userRequest) }] }],
+    generationConfig: { responseMimeType: 'application/json', responseJsonSchema: schema, maxOutputTokens: 4096 }
+  };
+}
+let geminiTransport = null; // לבדיקות בלבד: מחליף את הקריאה האמיתית לגוגל במוק
+async function callGemini(userRequest) {
+  const bodyObj = recipesGeminiBody(userRequest);
+  if (geminiTransport) return geminiTransport(bodyObj);
+  const url = 'https://generativelanguage.googleapis.com/v1beta/models/'
+    + encodeURIComponent(GEMINI_MODEL) + ':generateContent';
+  return httpsPost(url,
+    { 'Content-Type': 'application/json; charset=utf-8', 'x-goog-api-key': GEMINI_API_KEY },
+    JSON.stringify(bodyObj));
+}
+function recipesGeminiError(status, body) {
+  const b = String(body || '');
+  if (status === 429 || b.includes('RESOURCE_EXHAUSTED') || b.includes('quota'))
+    return [429, 'נגמרה המכסה של גוגל להיום. נסה שוב מחר.'];
+  if (status === 400 && (b.includes('API key') || b.includes('API_KEY')))
+    return [502, 'המפתח שהוגדר בשרת לא תקין.'];
+  if (status === 401 || status === 403)
+    return [502, 'המפתח שהוגדר בשרת נדחה על ידי גוגל.'];
+  if (status === 404)
+    return [502, 'המודל לא נמצא. ייתכן שצריך לעדכן את שם המודל בשרת.'];
+  return [502, 'השירות של גוגל לא זמין כרגע. נסה שוב בעוד כמה דקות.'];
+}
+
+async function handleRecipesAi(req, res, url) {
+  const p = url.pathname;
+  try {
+    if (req.method === 'GET' && p === '/recipes/health') {
+      return sendJson(res, 200, { ok: true, recipesAi: GEMINI_API_KEY ? 'ok' : 'not-configured' });
+    }
+
+    if (req.method === 'POST' && p === '/recipes/ai') {
+      const body = await readBody(req, MAX_BODY_RECIPES);
+      const deviceId = String(body.deviceId || '').trim();
+      const prompt = String(body.prompt || '').trim();
+      if (!/^[A-Za-z0-9._\-:]{8,128}$/.test(deviceId))
+        return sendJson(res, 400, { error: 'מזהה מכשיר לא תקין' });
+      if (prompt.length < 2)
+        return sendJson(res, 400, { error: 'צריך לכתוב מה להכין' });
+      if (prompt.length > 2000)
+        return sendJson(res, 400, { error: 'הבקשה ארוכה מדי, קצר אותה ונסה שוב' });
+      if (!GEMINI_API_KEY)
+        return sendJson(res, 503, { error: 'מצב AI בשרת לא הוגדר' });
+      if (rateLimited('recipes:ai:' + deviceId, 30, 60 * 60 * 1000))
+        return sendJson(res, 429, { error: 'יותר מדי בקשות, נסה שוב מאוחר יותר' });
+      const used = recipesUsedToday(deviceId);
+      if (used >= RECIPES_DAILY_LIMIT)
+        return sendJson(res, 429, { error: 'הגעת למכסת ה־AI היומית', limit: RECIPES_DAILY_LIMIT, used, remaining: 0 });
+      recipesAdjustUsage(deviceId, +1); // שריון מכסה לפני הקריאה; מוחזר אם הקריאה לגוגל נכשלת
+      let r;
+      try {
+        r = await callGemini(prompt);
+      } catch (e) {
+        recipesAdjustUsage(deviceId, -1);
+        return sendJson(res, 502, { error: 'אין חיבור לגוגל כרגע. נסה שוב בעוד כמה דקות.' });
+      }
+      if (r.status < 200 || r.status >= 300) {
+        recipesAdjustUsage(deviceId, -1);
+        const mapped = recipesGeminiError(r.status, r.body);
+        return sendJson(res, mapped[0], { error: mapped[1] });
+      }
+      let geminiJson;
+      try { geminiJson = JSON.parse(r.body); } catch (e) {
+        recipesAdjustUsage(deviceId, -1);
+        return sendJson(res, 502, { error: 'הבינה המלאכותית החזירה תשובה שלא הצלחתי לקרוא. נסה שוב.' });
+      }
+      const usedNow = recipesUsedToday(deviceId);
+      return sendJson(res, 200, {
+        ok: true, limit: RECIPES_DAILY_LIMIT, used: usedNow,
+        remaining: Math.max(0, RECIPES_DAILY_LIMIT - usedNow), response: geminiJson
+      });
+    }
+
+    return sendJson(res, 404, { error: 'לא נמצא' });
+  } catch (e) {
+    if (e.message === 'too_large') return sendJson(res, 413, { error: 'הבקשה גדולה מדי' });
+    if (e.message === 'bad_json') return sendJson(res, 400, { error: 'בקשה לא תקינה' });
+    console.error(e);
+    return sendJson(res, 500, { error: 'שגיאת שרת' });
+  }
+}
+
+// ============================================================
+// הגבאי (/gabai) — סנכרון נתוני בית כנסת לאפליקציית "הגבאי" v1.1+
+// ============================================================
+// מתפללים, עליות לתורה, תרומות ונדבות, זמני תפילות, מודעות ואזכרות.
+// הזדהות: קוד בית כנסת (אותו normalizeBusinessCode/validBusinessCode כמו
+// בשאר השירותים) + שם וטלפון הגבאי בהרשמה. שני תפקידים:
+//  • מתפלל — עם קוד בית הכנסת בלבד: קריאה ציבורית בלבד (/gabai/public):
+//    זמני תפילות, מודעות, אזכרות, ועליות השבת רק אם הגבאי פרסם אותן
+//    (ובלי סכומי נדבה). רשימת המתפללים והתרומות/חובות אף פעם לא יוצאות למתפלל.
+//  • גבאי — קוד בית הכנסת + קוד ניהול נפרד שהגבאי קובע בהרשמה (נשמר כגיבוב
+//    HMAC, לא כטקסט): קריאת כל הנתונים וכל כתיבה (sync/CRUD/זמנים/הגדרות)
+//    דורשות את קוד הניהול (גוף adminCode או כותרת x-gabai-admin).
+// זה עדיין אותו מודל בדיקה חלש כמו שאר השירותים בשלב זה: בלי טוקנים ובלי
+// SMS — מי שמשיג את קוד בית הכנסת רואה את המידע הציבורי, ומי שמשיג גם את
+// קוד הניהול יכול לערוך הכול.
+// פורמט הנתונים: האפליקציה שומרת כל רשומה כ"שורה" מסורלזת (אותו פורמט של
+// Logic.serialize באפליקציה). השרת שומר את השורות כמו שהן ומחזיר אותן כמו
+// שהן, ויודע לעשות עליהן CRUD נקודתי לפי מפתח הזהות של כל אוסף:
+// מתפלל = שם+טלפון, תרומה = id, עלייה = פרשה+חותמת שבת, מודעה = כל השורה,
+// אזכרה = שם+חודש+יום. זמני התפילות נשמרים כמחרוזת אחת (כמו באפליקציה).
+const GABAI_COLLECTIONS = ['persons', 'donations', 'aliyot', 'notices', 'yahrzeits'];
+const GABAI_LIMITS = { persons: 5000, donations: 50000, aliyot: 5000, notices: 5000, yahrzeits: 5000 };
+const GABAI_MAX_LINE = 4000;
+
+function gabaiSynagogues() {
+  if (!Array.isArray(gabaiStore.data.synagogues)) gabaiStore.data.synagogues = [];
+  return gabaiStore.data.synagogues;
+}
+function gabaiSynagogue(code) {
+  return gabaiSynagogues().find(s => s.businessCode === code) || null;
+}
+function gabaiDataAll() {
+  if (!gabaiStore.data.data || typeof gabaiStore.data.data !== 'object') gabaiStore.data.data = {};
+  return gabaiStore.data.data;
+}
+function gabaiData(code) {
+  const all = gabaiDataAll();
+  let d = all[code];
+  if (!d || typeof d !== 'object') {
+    d = { persons: [], donations: [], aliyot: [], times: '', notices: [], yahrzeits: [], nextDonationId: 1, updatedAt: 0 };
+    all[code] = d;
+  }
+  for (const c of GABAI_COLLECTIONS) if (!Array.isArray(d[c])) d[c] = [];
+  if (typeof d.times !== 'string') d.times = '';
+  if (!(d.nextDonationId >= 1)) d.nextDonationId = 1;
+  return d;
+}
+function gabaiCleanLines(v, coll) {
+  if (!Array.isArray(v) || v.length > GABAI_LIMITS[coll]) return null;
+  const out = [];
+  for (const x of v) {
+    if (typeof x !== 'string' || x.length > GABAI_MAX_LINE) return null;
+    out.push(x);
+  }
+  return out;
+}
+function gabaiLineKey(coll, line) {
+  const p = String(line || '').split('|');
+  if (coll === 'persons') return p[0] + '|' + (p[2] || '');
+  if (coll === 'donations') return p[0];
+  if (coll === 'aliyot') return p[0] + '|' + (p[1] || '');
+  if (coll === 'yahrzeits') return p[0] + '|' + (p[1] || '') + '|' + (p[2] || '');
+  return String(line || ''); // notices: כל השורה היא הזהות
+}
+function gabaiPublicData(code) {
+  const d = gabaiData(code);
+  return {
+    persons: d.persons, donations: d.donations, aliyot: d.aliyot, times: d.times,
+    notices: d.notices, yahrzeits: d.yahrzeits,
+    nextDonationId: d.nextDonationId, updatedAt: d.updatedAt || 0
+  };
+}
+function gabaiPublicSynagogue(s) {
+  return { businessCode: s.businessCode, synagogueName: s.synagogueName || '', name: s.name, phone: s.phone || '', publishAliyot: !!s.publishAliyot };
+}
+// קוד הניהול נשמר רק כגיבוב HMAC (עם מלח של קוד בית הכנסת), אף פעם לא בטקסט.
+function gabaiAdminHash(code, adminCode) {
+  return crypto.createHmac('sha256', EFFECTIVE_SECRET).update('gabai-admin:' + code + ':' + String(adminCode || '')).digest('hex');
+}
+function gabaiAdminCodeOf(req, body, url) {
+  if (body && typeof body.adminCode === 'string' && body.adminCode) return body.adminCode;
+  const h = req.headers['x-gabai-admin'];
+  if (typeof h === 'string' && h) return h;
+  if (url) { const q = url.searchParams.get('admin'); if (q) return q; }
+  return '';
+}
+function gabaiCheckAdmin(s, adminCode) {
+  return !!s && !!s.adminHash && !!adminCode && s.adminHash === gabaiAdminHash(s.businessCode, adminCode);
+}
+function gabaiValidAdminCode(c) { return typeof c === 'string' && c.length >= 4 && c.length <= 32; }
+// שורת עליות בלי כסף: בכל משבצת נשאר רק שם העולה (סכום 0, לא שולם).
+function gabaiStripAliyahLine(line) {
+  const p = String(line || '').split('|');
+  if (p.length < 2) return String(line || '');
+  const out = [p[0], p[1]];
+  for (let i = 2; i < 2 + 9; i++) {
+    const name = String(p[i] || '').split(',')[0];
+    out.push(name + ',0,0');
+  }
+  return out.join('|');
+}
+// רשומת העליות של השבת הקרובה: המוקדמת ביותר מתוך אלה שעוד לא עברו.
+function gabaiUpcomingAliyot(d) {
+  const startToday = (() => {
+    const parts = israelParts(now());
+    return new Date(parts.date + 'T00:00:00+02:00').getTime();
+  })();
+  const parsed = d.aliyot.map(line => {
+    const p = String(line).split('|');
+    return { line, ts: Number(p[1]) || 0 };
+  }).filter(x => x.ts >= startToday - 24 * 3600 * 1000);
+  if (!parsed.length) return [];
+  parsed.sort((a, b) => a.ts - b.ts);
+  return [gabaiStripAliyahLine(parsed[0].line)];
+}
+// התצוגה הציבורית למתפלל: בלי מתפללים, בלי תרומות — אף פעם.
+// גם בלי הטלפון של הגבאי (לא חלק מהמידע הציבורי).
+function gabaiPublicView(s) {
+  const d = gabaiData(s.businessCode);
+  const syn = gabaiPublicSynagogue(s);
+  delete syn.phone;
+  return {
+    synagogue: syn,
+    data: {
+      times: d.times,
+      notices: d.notices,
+      yahrzeits: d.yahrzeits,
+      aliyot: s.publishAliyot ? gabaiUpcomingAliyot(d) : []
+    }
+  };
+}
+
+async function handleGabai(req, res, url) {
+  const p = url.pathname;
+  try {
+    if (req.method === 'GET' && p === '/gabai/health') {
+      return sendJson(res, 200, { ok: true, gabai: 'ok' });
+    }
+
+    if (req.method === 'POST' && p === '/gabai/register') {
+      const body = await readBody(req, MAX_BODY_GABAI);
+      const code = normalizeBusinessCode(body.businessCode);
+      const name = cleanText(body.name, 60);
+      const phone = normalizePhone(body.phone);
+      const synagogueName = cleanText(body.synagogueName, 80);
+      const adminCode = typeof body.adminCode === 'string' ? body.adminCode : '';
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד בית כנסת לא תקין (2 עד 24 תווים)' });
+      if (!name) return sendJson(res, 400, { error: 'צריך שם גבאי' });
+      if (body.phone && !validPhone(phone)) return sendJson(res, 400, { error: 'מספר טלפון לא תקין' });
+      if (rateLimited('gabai:register:' + code + ':' + phone, 30, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי בקשות, נסה שוב מאוחר יותר' });
+      let s = gabaiSynagogue(code);
+      if (!s) {
+        // הרשמה ראשונה: הגבאי קובע קוד ניהול — בלעדיו אי אפשר יהיה לערוך כלום.
+        if (!gabaiValidAdminCode(adminCode)) return sendJson(res, 400, { error: 'צריך לקבוע קוד ניהול (4 עד 32 תווים) — רק איתו אפשר לערוך' });
+        s = { businessCode: code, synagogueName, name, phone: validPhone(phone) ? phone : '', adminHash: gabaiAdminHash(code, adminCode), publishAliyot: false, createdAt: now(), updatedAt: now() };
+        gabaiSynagogues().push(s);
+        gabaiData(code); // יצירת מאגר ריק לבית הכנסת
+      } else if (!s.adminHash) {
+        // בית כנסת שנוצר לפני שהיה קוד ניהול: הרישום הזה קובע אותו.
+        if (!gabaiValidAdminCode(adminCode)) return sendJson(res, 400, { error: 'צריך לקבוע קוד ניהול (4 עד 32 תווים) — רק איתו אפשר לערוך' });
+        s.adminHash = gabaiAdminHash(code, adminCode);
+        s.name = name;
+        if (synagogueName) s.synagogueName = synagogueName;
+        if (validPhone(phone)) s.phone = phone;
+        s.updatedAt = now();
+      } else {
+        // רישום חוזר של בית כנסת קיים: רק עם קוד הניהול הנכון.
+        if (!gabaiCheckAdmin(s, adminCode)) return sendJson(res, 403, { error: 'קוד ניהול שגוי — בית הכנסת כבר רשום. רק הגבאי עם קוד הניהול יכול לעדכן.' });
+        s.name = name; // מעדכן פרטים, לא יוצר כפילות ולא מוחק נתונים
+        if (synagogueName) s.synagogueName = synagogueName;
+        if (validPhone(phone)) s.phone = phone;
+        s.updatedAt = now();
+      }
+      gabaiStore.save();
+      return sendJson(res, 200, { ok: true, synagogue: gabaiPublicSynagogue(s), data: gabaiPublicData(code) });
+    }
+
+    // קריאה ציבורית למתפלל (קוד בית כנסת בלבד): זמנים, מודעות, אזכרות,
+    // ועליות השבת אם פורסמו — בלי סכומים. אין כאן מתפללים או תרומות.
+    if (req.method === 'GET' && p === '/gabai/public') {
+      const code = normalizeBusinessCode(url.searchParams.get('code'));
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד בית כנסת לא תקין' });
+      const s = gabaiSynagogue(code);
+      if (!s) return sendJson(res, 404, { error: 'בית הכנסת לא נמצא. בדקו את קוד בית הכנסת.' });
+      return sendJson(res, 200, Object.assign({ ok: true }, gabaiPublicView(s)));
+    }
+
+    // הגדרות בית הכנסת (שם, מתג פרסום עליות) — רק גבאי עם קוד ניהול.
+    if (req.method === 'POST' && p === '/gabai/settings') {
+      const body = await readBody(req, MAX_BODY_GABAI);
+      const code = normalizeBusinessCode(body.businessCode);
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד בית כנסת לא תקין' });
+      const s = gabaiSynagogue(code);
+      if (!s) return sendJson(res, 404, { error: 'בית הכנסת לא נמצא. צריך להירשם קודם.' });
+      if (!gabaiCheckAdmin(s, gabaiAdminCodeOf(req, body, url))) return sendJson(res, 403, { error: 'קוד ניהול חסר או שגוי — רק הגבאי יכול לשנות הגדרות' });
+      if (typeof body.synagogueName === 'string') s.synagogueName = cleanText(body.synagogueName, 80);
+      if (typeof body.publishAliyot === 'boolean') s.publishAliyot = body.publishAliyot;
+      if (gabaiValidAdminCode(body.newAdminCode)) s.adminHash = gabaiAdminHash(code, body.newAdminCode);
+      s.updatedAt = now();
+      gabaiStore.save();
+      return sendJson(res, 200, { ok: true, synagogue: gabaiPublicSynagogue(s) });
+    }
+
+    if (req.method === 'GET' && p === '/gabai/data') {
+      const code = normalizeBusinessCode(url.searchParams.get('code'));
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד בית כנסת לא תקין' });
+      const s = gabaiSynagogue(code);
+      if (!s) return sendJson(res, 404, { error: 'בית הכנסת לא נמצא. צריך להירשם קודם.' });
+      // כל הנתונים (כולל תרומות ומתפללים) — רק לגבאי עם קוד ניהול.
+      if (!gabaiCheckAdmin(s, gabaiAdminCodeOf(req, null, url))) return sendJson(res, 403, { error: 'קריאת כל הנתונים דורשת קוד ניהול של הגבאי. מתפללים רואים את התצוגה הציבורית.' });
+      return sendJson(res, 200, { ok: true, synagogue: gabaiPublicSynagogue(s), data: gabaiPublicData(code) });
+    }
+
+    // סנכרון מלא: האפליקציה שולחת את כל מצב בית הכנסת, השרת מחליף את העותק שלו.
+    if (req.method === 'POST' && p === '/gabai/sync') {
+      const body = await readBody(req, MAX_BODY_GABAI);
+      const code = normalizeBusinessCode(body.businessCode);
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד בית כנסת לא תקין' });
+      const s = gabaiSynagogue(code);
+      if (!s) return sendJson(res, 404, { error: 'בית הכנסת לא נמצא. צריך להירשם קודם.' });
+      if (!gabaiCheckAdmin(s, gabaiAdminCodeOf(req, body, url))) return sendJson(res, 403, { error: 'קוד ניהול חסר או שגוי — רק הגבאי יכול לערוך' });
+      if (rateLimited('gabai:sync:' + code, 600, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי בקשות, נסה שוב מאוחר יותר' });
+      const src = body.data && typeof body.data === 'object' ? body.data : {};
+      const cleaned = {};
+      for (const c of GABAI_COLLECTIONS) {
+        if (src[c] === undefined) continue;
+        const lines = gabaiCleanLines(src[c], c);
+        if (lines === null) return sendJson(res, 400, { error: 'נתונים לא תקינים באוסף ' + c });
+        cleaned[c] = lines;
+      }
+      if (src.times !== undefined && (typeof src.times !== 'string' || src.times.length > GABAI_MAX_LINE)) {
+        return sendJson(res, 400, { error: 'נתוני זמני תפילות לא תקינים' });
+      }
+      const d = gabaiData(code);
+      for (const c of Object.keys(cleaned)) d[c] = cleaned[c];
+      if (src.times !== undefined) d.times = src.times;
+      if (src.nextDonationId !== undefined) {
+        const n = Number(src.nextDonationId);
+        // המונה רק עולה: הורדה שלו הייתה גורמת להתנגשות מזהי תרומות בין מכשירים
+        if (Number.isFinite(n) && n >= 1) d.nextDonationId = Math.max(d.nextDonationId, Math.floor(n));
+      }
+      d.updatedAt = now();
+      s.updatedAt = now();
+      gabaiStore.save();
+      const counts = {};
+      for (const c of GABAI_COLLECTIONS) counts[c] = d[c].length;
+      return sendJson(res, 200, { ok: true, updatedAt: d.updatedAt, counts });
+    }
+
+    // זמני תפילות בנפרד (מחרוזת אחת, כמו באפליקציה)
+    if (req.method === 'POST' && p === '/gabai/times') {
+      const body = await readBody(req, MAX_BODY_GABAI);
+      const code = normalizeBusinessCode(body.businessCode);
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד בית כנסת לא תקין' });
+      const ts = gabaiSynagogue(code);
+      if (!ts) return sendJson(res, 404, { error: 'בית הכנסת לא נמצא. צריך להירשם קודם.' });
+      if (!gabaiCheckAdmin(ts, gabaiAdminCodeOf(req, body, url))) return sendJson(res, 403, { error: 'קוד ניהול חסר או שגוי — רק הגבאי יכול לערוך' });
+      if (typeof body.times !== 'string' || body.times.length > GABAI_MAX_LINE) return sendJson(res, 400, { error: 'זמני תפילות לא תקינים' });
+      const d = gabaiData(code);
+      d.times = body.times;
+      d.updatedAt = now();
+      gabaiStore.save();
+      return sendJson(res, 200, { ok: true, updatedAt: d.updatedAt });
+    }
+
+    // CRUD נקודתי לכל אוסף: POST /gabai/<collection> = upsert של שורה אחת,
+    // POST /gabai/<collection>/delete = מחיקת שורה אחת (לפי אותו מפתח זהות).
+    const m = /^\/gabai\/(persons|donations|aliyot|notices|yahrzeits)(\/delete)?$/.exec(p);
+    if (req.method === 'POST' && m) {
+      const coll = m[1];
+      const isDelete = !!m[2];
+      const body = await readBody(req, MAX_BODY_GABAI);
+      const code = normalizeBusinessCode(body.businessCode);
+      if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד בית כנסת לא תקין' });
+      const cs = gabaiSynagogue(code);
+      if (!cs) return sendJson(res, 404, { error: 'בית הכנסת לא נמצא. צריך להירשם קודם.' });
+      if (!gabaiCheckAdmin(cs, gabaiAdminCodeOf(req, body, url))) return sendJson(res, 403, { error: 'קוד ניהול חסר או שגוי — רק הגבאי יכול לערוך' });
+      const line = body.line;
+      if (typeof line !== 'string' || !line || line.length > GABAI_MAX_LINE) return sendJson(res, 400, { error: 'שורת נתונים לא תקינה' });
+      if (rateLimited('gabai:crud:' + code, 2000, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי בקשות, נסה שוב מאוחר יותר' });
+      const d = gabaiData(code);
+      const key = gabaiLineKey(coll, line);
+      const idx = d[coll].findIndex(l => gabaiLineKey(coll, l) === key);
+      if (isDelete) {
+        if (idx < 0) return sendJson(res, 404, { error: 'הרשומה לא נמצאה' });
+        d[coll].splice(idx, 1);
+      } else if (idx >= 0) {
+        d[coll][idx] = line;
+      } else {
+        if (d[coll].length >= GABAI_LIMITS[coll]) return sendJson(res, 400, { error: 'האוסף מלא' });
+        d[coll].push(line);
+      }
+      d.updatedAt = now();
+      gabaiStore.save();
+      return sendJson(res, 200, { ok: true, count: d[coll].length, updatedAt: d.updatedAt });
+    }
+
+    return sendJson(res, 404, { error: 'לא נמצא' });
+  } catch (e) {
+    if (e.message === 'too_large') return sendJson(res, 413, { error: 'הבקשה גדולה מדי' });
+    if (e.message === 'bad_json') return sendJson(res, 400, { error: 'בקשה לא תקינה' });
+    console.error(e);
+    return sendJson(res, 500, { error: 'שגיאת שרת' });
+  }
+}
+
 // ---------- שרת אחד, ניתוב לפי נתיב ----------
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
@@ -1536,17 +2735,25 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.3.0',
+      version: '1.7.0',
       services: [
         { name: 'statusone', version: '1.7.0', basePath: '/' },
         { name: 'barber-queue', version: '1.0.0', basePath: '/api' },
         { name: 'family-locator', version: '3.0.0', basePath: '/family' },
         { name: 'links', version: '1.1.0', basePath: '/links' },
-        { name: 'attendance', version: '1.0.0', basePath: '/attendance' }
+        { name: 'attendance', version: '1.0.0', basePath: '/attendance' },
+        { name: 'agent', version: '1.0.0', basePath: '/agent' },
+        { name: 'shawarma', version: '1.0.0', basePath: '/shawarma' },
+        { name: 'recipes-ai', version: '1.0.0', basePath: '/recipes' },
+        { name: 'gabai', version: '1.0.0', basePath: '/gabai' }
       ],
       family: 'ok',
       links: 'ok',
       attendance: 'ok',
+      agent: 'ok',
+      shawarma: 'ok',
+      gabai: 'ok',
+      recipesAi: GEMINI_API_KEY ? 'ok' : 'not-configured',
       smsProvider: SMS_PROVIDER,
       ownerConfigured: !!(OWNER_PHONE && validPhone(OWNER_PHONE)),
       maxVideoDurationMs: MAX_VIDEO_DURATION_MS,
@@ -1557,13 +2764,19 @@ const server = http.createServer(async (req, res) => {
   if (p === '/family' || p.startsWith('/family/')) return handleFamily(req, res, url);
   if (p === '/links' || p.startsWith('/links/')) return handleLinks(req, res, url);
   if (p === '/attendance' || p.startsWith('/attendance/')) return handleAttendance(req, res, url);
+  if (p === '/agent' || p.startsWith('/agent/')) return handleAgent(req, res, url);
+  if (p === '/shawarma' || p.startsWith('/shawarma/')) return handleShawarma(req, res, url);
+  if (p === '/recipes' || p.startsWith('/recipes/')) return handleRecipesAi(req, res, url);
+  if (p === '/gabai' || p.startsWith('/gabai/')) return handleGabai(req, res, url);
   return handleStatus(req, res, url);
 });
 
 if (require.main === module) {
-  server.listen(PORT, () => console.log('שרת משולב (StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress + שעון נוכחות) — מאזין על פורט ' + server.address().port + ' (SMS: ' + SMS_PROVIDER + ')'));
+  server.listen(PORT, () => console.log('שרת משולב (StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress + שעון נוכחות + סוכן לקוחות + הזמנות שווארמה + מתכוני AI + הגבאי) — מאזין על פורט ' + server.address().port + ' (SMS: ' + SMS_PROVIDER + ', RecipesAI: ' + (GEMINI_API_KEY ? 'ok' : 'not-configured') + ')'));
 }
-module.exports = { server, statusStore, barberStore, familyStore, linksStore, attendanceStore, normalizePhone, validPhone, feedFor, viewsFor, STATUS_TTL_MS, isOwnerPhone, isOwnerUser, isAdminBlocked,
-  normalizeFamilyCode, validFamilyCode, handleFamily, handleLinks, handleAttendance, israelParts, attPair, attReport, validHttpUrl,
+module.exports = { server, statusStore, barberStore, familyStore, linksStore, attendanceStore, agentStore, shawarmaStore, recipesStore, gabaiStore, handleGabai, gabaiLineKey, gabaiPublicData, gabaiPublicView, gabaiStripAliyahLine, gabaiCheckAdmin, normalizePhone, validPhone, feedFor, viewsFor, STATUS_TTL_MS, isOwnerPhone, isOwnerUser, isAdminBlocked,
+  handleRecipesAi, recipesUsedToday, recipesPromptText, recipesGeminiBody, RECIPES_DAILY_LIMIT,
+  __setGeminiTransport: (fn) => { geminiTransport = fn; },
+  normalizeFamilyCode, validFamilyCode, handleFamily, handleLinks, handleAttendance, handleAgent, handleShawarma, shPriceOrder, SHAWARMA_STATUSES, agentMatch, agentNorm, israelParts, attPair, attReport, validHttpUrl,
   isPrivateIp, validatePreviewUrl, parseLinkPreview, sanitizeLink, extractUrlFromText, fetchLinkPreview,
   detectVideoType, mp4DurationMs, videoError, MAX_VIDEO_DURATION_MS, MAX_VIDEO_BYTES };
