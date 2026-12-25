@@ -1,10 +1,11 @@
-// שרת משולב — StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress + שעון נוכחות + סוכן לקוחות + הזמנות שווארמה + מתכוני AI + הגבאי, Node בלי תלויות חיצוניות.
+// שרת משולב — StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress + שעון נוכחות + סוכן לקוחות + הזמנות שווארמה + מתכוני AI + הגבאי + השומר, Node בלי תלויות חיצוניות.
 // שירות אחד ב-Render: StatusOne בשורש (/auth/*, /statuses, /admin/*, /media/video),
 // תור לספר תחת /api/*, מיקום משפחתי תחת /family/*, קישורי AliExpress תחת /links/*,
 // שעון נוכחות תחת /attendance/*, סוכן לקוחות תחת /agent/*, הזמנות שווארמה תחת /shawarma/*,
 // מתכוני AI של "מתכונים של דוד" תחת /recipes/* (מפתח Gemini של דוד במשתנה סביבה בלבד),
-// הגבאי תחת /gabai/* (סנכרון נתוני בית כנסת לאפליקציית "הגבאי") — בדיוק כמו בשרתים המקוריים, בלי לשנות את האפליקציות הקיימות.
-// אחסון נפרד לכל אפליקציה בתוך DATA_DIR: status/ (data.json + images + videos), barber/ (data.json), family/ (data.json), links/ (data.json), attendance/ (data.json), agent/ (data.json), shawarma/ (data.json), recipes/ (data.json — ספירת מכסת AI יומית בלבד), gabai/ (data.json).
+// הגבאי תחת /gabai/* (סנכרון נתוני בית כנסת לאפליקציית "הגבאי"),
+// השומר תחת /guard/* (התראות חירום קהילתיות לאפליקציית "השומר") — בדיוק כמו בשרתים המקוריים, בלי לשנות את האפליקציות הקיימות.
+// אחסון נפרד לכל אפליקציה בתוך DATA_DIR: status/ (data.json + images + videos), barber/ (data.json), family/ (data.json), links/ (data.json), attendance/ (data.json), agent/ (data.json), shawarma/ (data.json), recipes/ (data.json — ספירת מכסת AI יומית בלבד), gabai/ (data.json), guard/ (data.json).
 'use strict';
 const http = require('http');
 const https = require('https');
@@ -30,6 +31,7 @@ const MAX_BODY_AGENT = 64 * 1024;        // סוכן לקוחות
 const MAX_BODY_SHAWARMA = 64 * 1024;     // הזמנות שווארמה
 const MAX_BODY_RECIPES = 64 * 1024;      // מתכוני AI
 const MAX_BODY_GABAI = 4 * 1024 * 1024;  // הגבאי: סנכרון מלא של כל נתוני בית הכנסת
+const MAX_BODY_GUARD = 64 * 1024;        // השומר: הרשמה/מיקום/התראות
 // מפתח ה־Gemini של דוד למתכוני AI — רק ממשתנה סביבה בשרת. אף פעם לא בקוד ולא ב־git.
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
 // ברירת מחדל Flash-Lite: במכסה החינמית (דצמבר 2026) מודלי Flash רגילים נותנים רק
@@ -91,6 +93,8 @@ const recipesStore = new JsonStore(path.join(DATA_DIR, 'recipes'),
   { usage: {} }, []);
 const gabaiStore = new JsonStore(path.join(DATA_DIR, 'gabai'),
   { synagogues: [], data: {} }, []);
+const guardStore = new JsonStore(path.join(DATA_DIR, 'guard'),
+  { users: [], alerts: [] }, []);
 
 // ---------- עזרים משותפים ----------
 const now = () => Date.now();
@@ -1455,7 +1459,7 @@ function attReport(code, month) {
       }
       const days = Array.from(dayMap.values()).sort((a, b) => a.date < b.date ? -1 : 1);
       for (const d of days) d.hours = hoursOf(d.minutes);
-      return { name: e.name, phone: e.phone, days, totalMinutes, totalHours: hoursOf(totalMinutes) };
+      return { name: e.name, phone: e.phone, hourlyRate: e.hourlyRate || 0, days, totalMinutes, totalHours: hoursOf(totalMinutes) };
     });
   return { month, employees };
 }
@@ -1476,6 +1480,11 @@ async function handleAttendance(req, res, url) {
       if (!validPhone(phone)) return sendJson(res, 400, { error: 'מספר טלפון לא תקין' });
       if (!validBusinessCode(code)) return sendJson(res, 400, { error: 'קוד עסק לא תקין (2 עד 24 תווים)' });
       if (rateLimited('attendance:register:' + code + ':' + phone, 20, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי בקשות, נסה שוב מאוחר יותר' });
+      // שכר שעתי אופציונלי (v1.7.1): מספר חיובי עד 10000. ערך לא תקין מתעלמים ממנו
+      // (לא דוחים את הרישום); שדה חסר ברישום חוזר לא מוחק שכר שכבר נשמר.
+      const rateRaw = body.hourlyRate;
+      const rate = (typeof rateRaw === 'number' && isFinite(rateRaw) && rateRaw > 0 && rateRaw <= 10000)
+        ? Math.round(rateRaw * 100) / 100 : null;
       let e = attEmployee(code, phone);
       if (!e) {
         e = { businessCode: code, name, phone, createdAt: now(), updatedAt: now() };
@@ -1483,8 +1492,9 @@ async function handleAttendance(req, res, url) {
       } else {
         e.name = name; e.updatedAt = now(); // רישום חוזר מעדכן שם, לא יוצר כפילות
       }
+      if (rate != null) e.hourlyRate = rate;
       attendanceStore.save();
-      return sendJson(res, 200, { ok: true, employee: { name: e.name, phone: e.phone, businessCode: e.businessCode } });
+      return sendJson(res, 200, { ok: true, employee: { name: e.name, phone: e.phone, businessCode: e.businessCode, hourlyRate: e.hourlyRate || 0 } });
     }
 
     if (req.method === 'POST' && p === '/attendance/clock') {
@@ -2723,6 +2733,240 @@ async function handleGabai(req, res, url) {
   }
 }
 
+
+// ============================================================
+// השומר (/guard) — התראות חירום קהילתיות לאפליקציית "השומר"
+// ============================================================
+// מודל (חלש, כמו שאר השירותים בשלב זה — בלי אימות SMS): נרשמים עם שם וטלפון.
+// בהרשמה השרת מנפיק טוקן אקראי למכשיר; פעולות רגישות (עדכון מיקום, יצירת
+// התראה, "בדרך", ביטול, דיווח) דורשות טלפון + טוקן תואם. ביטול התראה אפשרי
+// רק מהמכשיר של השולח (אותו טלפון ואותו טוקן). הרשמה חוזרת מאותו טלפון
+// מנפיקה טוקן חדש ומבטלת את הישן — כלומר מי שיודע מספר טלפון של אחר יכול
+// תיאורטית להתחזות אליו; זו מגבלה ידועה של מצב הבדיקה בלי SMS.
+// התראה פעילה: עד GUARD_ALERT_TTL_MS מרגע היצירה, או עד ביטול השולח.
+// אחרי ביטול: חסימת הפעלה חוזרת של GUARD_COOLDOWN_MS לאותו משתמש.
+const GUARD_ALERT_TTL_MS = 60 * 60 * 1000;      // התראה פעילה עד שעה
+const GUARD_COOLDOWN_MS = 10 * 60 * 1000;       // אחרי ביטול — 10 דקות בלי התראה חדשה
+const GUARD_FRESH_LOC_MS = 15 * 60 * 1000;      // מיקום "טרי" לספירת מקבלים
+const GUARD_DEFAULT_RADIUS_KM = 2;
+const GUARD_MIN_RADIUS_KM = 0.5;
+const GUARD_MAX_RADIUS_KM = 10;
+
+function haversineKm(lat1, lng1, lat2, lng2) {
+  const R = 6371;
+  const dLat = (lat2 - lat1) * Math.PI / 180;
+  const dLng = (lng2 - lng1) * Math.PI / 180;
+  const a = Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+    Math.cos(lat1 * Math.PI / 180) * Math.cos(lat2 * Math.PI / 180) *
+    Math.sin(dLng / 2) * Math.sin(dLng / 2);
+  return 2 * R * Math.asin(Math.min(1, Math.sqrt(a)));
+}
+function guardUsers() {
+  if (!Array.isArray(guardStore.data.users)) guardStore.data.users = [];
+  return guardStore.data.users;
+}
+function guardAlerts() {
+  if (!Array.isArray(guardStore.data.alerts)) guardStore.data.alerts = [];
+  return guardStore.data.alerts;
+}
+function guardUserByPhone(phone) {
+  return guardUsers().find(u => u.phone === phone) || null;
+}
+function guardTokenHash(phone, token) {
+  return crypto.createHmac('sha256', EFFECTIVE_SECRET).update('guard:' + phone + ':' + String(token || '')).digest('hex');
+}
+function guardAuth(phone, token) {
+  const u = guardUserByPhone(phone);
+  if (!u || !token) return null;
+  const h = guardTokenHash(phone, token);
+  if (h.length !== u.tokenHash.length) return null;
+  return crypto.timingSafeEqual(Buffer.from(h), Buffer.from(u.tokenHash)) ? u : null;
+}
+function guardValidLatLng(lat, lng) {
+  return isFinite(lat) && isFinite(lng) && lat >= -90 && lat <= 90 && lng >= -180 && lng <= 180;
+}
+function guardRadius(v) {
+  const r = Number(v);
+  if (!isFinite(r)) return GUARD_DEFAULT_RADIUS_KM;
+  return Math.min(GUARD_MAX_RADIUS_KM, Math.max(GUARD_MIN_RADIUS_KM, r));
+}
+function guardAlertActive(a) {
+  return a && a.status === 'active' && (now() - a.createdAt) < GUARD_ALERT_TTL_MS;
+}
+function guardActiveAlertOf(phone) {
+  return guardAlerts().find(a => a.phone === phone && guardAlertActive(a)) || null;
+}
+function publicGuardUser(u) {
+  return { name: u.name || '', phone: u.phone, radiusKm: u.radiusKm || GUARD_DEFAULT_RADIUS_KM, createdAt: u.createdAt || 0 };
+}
+// כמה משתמשים אחרים יקבלו את ההתראה: מיקום טרי + המרחק בתוך הרדיוס שהם בחרו.
+function guardNearbyCount(alert) {
+  let n = 0;
+  for (const u of guardUsers()) {
+    if (u.phone === alert.phone) continue;
+    if (u.lat == null || u.lng == null || !u.lastLocTs) continue;
+    if (now() - u.lastLocTs > GUARD_FRESH_LOC_MS) continue;
+    if (haversineKm(alert.lat, alert.lng, u.lat, u.lng) <= (u.radiusKm || GUARD_DEFAULT_RADIUS_KM)) n++;
+  }
+  return n;
+}
+function publicGuardAlert(a, forPhone, fromLat, fromLng) {
+  const out = {
+    id: a.id, name: a.name || '', phone: a.phone,
+    lat: a.lat, lng: a.lng, createdAt: a.createdAt,
+    comingCount: (a.coming || []).length,
+    reportCount: (a.reports || []).length,
+    iAmComing: (a.coming || []).includes(forPhone),
+    reportedByMe: (a.reports || []).includes(forPhone)
+  };
+  if (fromLat != null && fromLng != null) out.distanceKm = Math.round(haversineKm(fromLat, fromLng, a.lat, a.lng) * 10) / 10;
+  return out;
+}
+
+async function handleGuard(req, res, url) {
+  const p = url.pathname;
+  try {
+    if (req.method === 'GET' && p === '/guard/health') {
+      return sendJson(res, 200, { ok: true, guard: 'ok' });
+    }
+
+    if (req.method === 'POST' && p === '/guard/register') {
+      const body = await readBody(req, MAX_BODY_GUARD);
+      const name = cleanText(body.name, 60);
+      const phone = normalizePhone(body.phone);
+      if (!name) return sendJson(res, 400, { error: 'צריך שם' });
+      if (!validPhone(phone)) return sendJson(res, 400, { error: 'מספר טלפון לא תקין' });
+      if (rateLimited('guard:register:' + phone, 20, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי בקשות, נסה שוב מאוחר יותר' });
+      const token = crypto.randomBytes(24).toString('hex');
+      let u = guardUserByPhone(phone);
+      if (!u) {
+        u = { id: uid(), name, phone, tokenHash: guardTokenHash(phone, token), lat: null, lng: null, lastLocTs: 0, radiusKm: guardRadius(body.radiusKm), cooldownUntil: 0, createdAt: now() };
+        guardUsers().push(u);
+      } else {
+        u.name = name; // רישום חוזר מעדכן שם ומנפיק טוקן חדש (מבטל את הישן)
+        u.tokenHash = guardTokenHash(phone, token);
+        if (body.radiusKm != null) u.radiusKm = guardRadius(body.radiusKm);
+      }
+      guardStore.save();
+      return sendJson(res, 200, { ok: true, user: publicGuardUser(u), token });
+    }
+
+    if (req.method === 'POST' && p === '/guard/location') {
+      const body = await readBody(req, MAX_BODY_GUARD);
+      const phone = normalizePhone(body.phone);
+      const u = guardAuth(phone, body.token);
+      if (!u) return sendJson(res, 403, { error: 'התחברות לא תקינה — צריך להירשם מחדש' });
+      const lat = Number(body.lat), lng = Number(body.lng);
+      if (!guardValidLatLng(lat, lng)) return sendJson(res, 400, { error: 'מיקום לא תקין' });
+      if (rateLimited('guard:loc:' + phone, 600, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי עדכוני מיקום, נסה שוב מאוחר יותר' });
+      if (body.radiusKm != null) u.radiusKm = guardRadius(body.radiusKm);
+      u.lat = lat; u.lng = lng; u.lastLocTs = now();
+      guardStore.save();
+      return sendJson(res, 200, { ok: true, updatedAt: u.lastLocTs });
+    }
+
+    if (req.method === 'POST' && p === '/guard/alert') {
+      const body = await readBody(req, MAX_BODY_GUARD);
+      const phone = normalizePhone(body.phone);
+      const u = guardAuth(phone, body.token);
+      if (!u) return sendJson(res, 403, { error: 'התחברות לא תקינה — צריך להירשם מחדש' });
+      const lat = Number(body.lat), lng = Number(body.lng);
+      if (!guardValidLatLng(lat, lng)) return sendJson(res, 400, { error: 'מיקום לא תקין — אי אפשר לשלוח התראה בלי מיקום' });
+      if (rateLimited('guard:alert:' + phone, 10, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי התראות, נסה שוב מאוחר יותר' });
+      const existing = guardActiveAlertOf(phone);
+      if (existing) return sendJson(res, 409, { error: 'כבר יש לך התראה פעילה', alert: publicGuardAlert(existing, phone, lat, lng) });
+      if (u.cooldownUntil && now() < u.cooldownUntil) {
+        return sendJson(res, 429, { error: 'ההתראה בוטלה לא מזמן — אפשר לשלוח שוב בעוד כמה דקות', retryAfterSec: Math.ceil((u.cooldownUntil - now()) / 1000) });
+      }
+      const a = { id: uid(), phone, name: u.name, lat, lng, createdAt: now(), status: 'active', cancelledAt: 0, coming: [], reports: [] };
+      guardAlerts().push(a);
+      u.lat = lat; u.lng = lng; u.lastLocTs = now();
+      guardStore.save();
+      return sendJson(res, 200, { ok: true, alert: publicGuardAlert(a, phone, lat, lng), nearbyCount: guardNearbyCount(a) });
+    }
+
+    if (req.method === 'GET' && p === '/guard/alerts') {
+      const phone = normalizePhone(url.searchParams.get('phone'));
+      const u = guardAuth(phone, url.searchParams.get('token'));
+      if (!u) return sendJson(res, 403, { error: 'התחברות לא תקינה — צריך להירשם מחדש' });
+      const lat = Number(url.searchParams.get('lat')), lng = Number(url.searchParams.get('lng'));
+      if (!guardValidLatLng(lat, lng)) return sendJson(res, 400, { error: 'מיקום לא תקין' });
+      const radiusKm = guardRadius(url.searchParams.get('radiusKm') != null ? Number(url.searchParams.get('radiusKm')) : u.radiusKm);
+      const alerts = guardAlerts()
+        .filter(a => guardAlertActive(a) && a.phone !== phone)
+        .map(a => publicGuardAlert(a, phone, lat, lng))
+        .filter(a => a.distanceKm <= radiusKm)
+        .sort((x, y) => x.distanceKm - y.distanceKm);
+      return sendJson(res, 200, { ok: true, alerts });
+    }
+
+    if (req.method === 'GET' && p === '/guard/myalert') {
+      const phone = normalizePhone(url.searchParams.get('phone'));
+      const u = guardAuth(phone, url.searchParams.get('token'));
+      if (!u) return sendJson(res, 403, { error: 'התחברות לא תקינה — צריך להירשם מחדש' });
+      const a = guardActiveAlertOf(phone);
+      const out = { ok: true, alert: null, cooldownUntil: u.cooldownUntil || 0 };
+      if (a) {
+        out.alert = publicGuardAlert(a, phone, a.lat, a.lng);
+        out.alert.nearbyCount = guardNearbyCount(a);
+        out.alert.coming = (a.coming || []).map(cp => {
+          const cu = guardUserByPhone(cp);
+          return { name: cu ? cu.name : '', phone: cp };
+        });
+      }
+      return sendJson(res, 200, out);
+    }
+
+    if (req.method === 'POST' && p === '/guard/coming') {
+      const body = await readBody(req, MAX_BODY_GUARD);
+      const phone = normalizePhone(body.phone);
+      const u = guardAuth(phone, body.token);
+      if (!u) return sendJson(res, 403, { error: 'התחברות לא תקינה — צריך להירשם מחדש' });
+      const a = guardAlerts().find(x => x.id === String(body.alertId || ''));
+      if (!a || !guardAlertActive(a)) return sendJson(res, 404, { error: 'ההתראה לא נמצאה או כבר לא פעילה' });
+      if (a.phone === phone) return sendJson(res, 400, { error: 'זו ההתראה שלך' });
+      if (!a.coming.includes(phone)) { a.coming.push(phone); guardStore.save(); }
+      return sendJson(res, 200, { ok: true, comingCount: a.coming.length });
+    }
+
+    if (req.method === 'POST' && p === '/guard/report') {
+      const body = await readBody(req, MAX_BODY_GUARD);
+      const phone = normalizePhone(body.phone);
+      const u = guardAuth(phone, body.token);
+      if (!u) return sendJson(res, 403, { error: 'התחברות לא תקינה — צריך להירשם מחדש' });
+      const a = guardAlerts().find(x => x.id === String(body.alertId || ''));
+      if (!a) return sendJson(res, 404, { error: 'ההתראה לא נמצאה' });
+      if (a.phone === phone) return sendJson(res, 400, { error: 'זו ההתראה שלך' });
+      if (!a.reports.includes(phone)) { a.reports.push(phone); guardStore.save(); }
+      return sendJson(res, 200, { ok: true, reportCount: a.reports.length });
+    }
+
+    if (req.method === 'POST' && p === '/guard/cancel') {
+      const body = await readBody(req, MAX_BODY_GUARD);
+      const phone = normalizePhone(body.phone);
+      const u = guardAuth(phone, body.token);
+      if (!u) return sendJson(res, 403, { error: 'התחברות לא תקינה — צריך להירשם מחדש' });
+      const a = guardAlerts().find(x => x.id === String(body.alertId || ''));
+      if (!a) return sendJson(res, 404, { error: 'ההתראה לא נמצאה' });
+      if (a.phone !== phone) return sendJson(res, 403, { error: 'רק מי ששלח את ההתראה יכול לבטל אותה, מהטלפון שלו' });
+      if (a.status === 'active') {
+        a.status = 'cancelled';
+        a.cancelledAt = now();
+        u.cooldownUntil = now() + GUARD_COOLDOWN_MS;
+        guardStore.save();
+      }
+      return sendJson(res, 200, { ok: true, cancelled: true, cooldownUntil: u.cooldownUntil || 0 });
+    }
+
+    return sendJson(res, 404, { error: 'לא נמצא' });
+  } catch (e) {
+    if (e.message === 'too_large') return sendJson(res, 413, { error: 'הבקשה גדולה מדי' });
+    if (e.message === 'bad_json') return sendJson(res, 400, { error: 'בקשה לא תקינה' });
+    console.error(e);
+    return sendJson(res, 500, { error: 'שגיאת שרת' });
+  }
+}
+
 // ---------- שרת אחד, ניתוב לפי נתיב ----------
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
@@ -2735,9 +2979,9 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.7.0',
+      version: '1.8.0',
       services: [
-        { name: 'statusone', version: '1.7.0', basePath: '/' },
+        { name: 'statusone', version: '1.8.0', basePath: '/' },
         { name: 'barber-queue', version: '1.0.0', basePath: '/api' },
         { name: 'family-locator', version: '3.0.0', basePath: '/family' },
         { name: 'links', version: '1.1.0', basePath: '/links' },
@@ -2745,7 +2989,8 @@ const server = http.createServer(async (req, res) => {
         { name: 'agent', version: '1.0.0', basePath: '/agent' },
         { name: 'shawarma', version: '1.0.0', basePath: '/shawarma' },
         { name: 'recipes-ai', version: '1.0.0', basePath: '/recipes' },
-        { name: 'gabai', version: '1.0.0', basePath: '/gabai' }
+        { name: 'gabai', version: '1.0.0', basePath: '/gabai' },
+        { name: 'guard', version: '1.0.0', basePath: '/guard' }
       ],
       family: 'ok',
       links: 'ok',
@@ -2753,6 +2998,7 @@ const server = http.createServer(async (req, res) => {
       agent: 'ok',
       shawarma: 'ok',
       gabai: 'ok',
+      guard: 'ok',
       recipesAi: GEMINI_API_KEY ? 'ok' : 'not-configured',
       smsProvider: SMS_PROVIDER,
       ownerConfigured: !!(OWNER_PHONE && validPhone(OWNER_PHONE)),
@@ -2768,13 +3014,14 @@ const server = http.createServer(async (req, res) => {
   if (p === '/shawarma' || p.startsWith('/shawarma/')) return handleShawarma(req, res, url);
   if (p === '/recipes' || p.startsWith('/recipes/')) return handleRecipesAi(req, res, url);
   if (p === '/gabai' || p.startsWith('/gabai/')) return handleGabai(req, res, url);
+  if (p === '/guard' || p.startsWith('/guard/')) return handleGuard(req, res, url);
   return handleStatus(req, res, url);
 });
 
 if (require.main === module) {
-  server.listen(PORT, () => console.log('שרת משולב (StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress + שעון נוכחות + סוכן לקוחות + הזמנות שווארמה + מתכוני AI + הגבאי) — מאזין על פורט ' + server.address().port + ' (SMS: ' + SMS_PROVIDER + ', RecipesAI: ' + (GEMINI_API_KEY ? 'ok' : 'not-configured') + ')'));
+  server.listen(PORT, () => console.log('שרת משולב (StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress + שעון נוכחות + סוכן לקוחות + הזמנות שווארמה + מתכוני AI + הגבאי + השומר) — מאזין על פורט ' + server.address().port + ' (SMS: ' + SMS_PROVIDER + ', RecipesAI: ' + (GEMINI_API_KEY ? 'ok' : 'not-configured') + ')'));
 }
-module.exports = { server, statusStore, barberStore, familyStore, linksStore, attendanceStore, agentStore, shawarmaStore, recipesStore, gabaiStore, handleGabai, gabaiLineKey, gabaiPublicData, gabaiPublicView, gabaiStripAliyahLine, gabaiCheckAdmin, normalizePhone, validPhone, feedFor, viewsFor, STATUS_TTL_MS, isOwnerPhone, isOwnerUser, isAdminBlocked,
+module.exports = { server, statusStore, barberStore, familyStore, linksStore, attendanceStore, agentStore, shawarmaStore, recipesStore, gabaiStore, guardStore, handleGuard, haversineKm, guardAlertActive, GUARD_ALERT_TTL_MS, GUARD_COOLDOWN_MS, handleGabai, gabaiLineKey, gabaiPublicData, gabaiPublicView, gabaiStripAliyahLine, gabaiCheckAdmin, normalizePhone, validPhone, feedFor, viewsFor, STATUS_TTL_MS, isOwnerPhone, isOwnerUser, isAdminBlocked,
   handleRecipesAi, recipesUsedToday, recipesPromptText, recipesGeminiBody, RECIPES_DAILY_LIMIT,
   __setGeminiTransport: (fn) => { geminiTransport = fn; },
   normalizeFamilyCode, validFamilyCode, handleFamily, handleLinks, handleAttendance, handleAgent, handleShawarma, shPriceOrder, SHAWARMA_STATUSES, agentMatch, agentNorm, israelParts, attPair, attReport, validHttpUrl,
