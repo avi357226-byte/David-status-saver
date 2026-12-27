@@ -1,18 +1,13 @@
 {
-  "dependencies": {
-    "@whiskeysockets/baileys": "^6.7.9",
-    "pino": "^9.5.0",
-    "qrcode": "^1.5.4"
-  },
-  "description": "בוט סטטוסים מתוזמנים לוואטסאפ — שירות עצמאי מרובה־משתמשים (Baileys, חיבור QR לא־רשמי לכל לקוח)",
+  "description": "שרת משולב — StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress + שעון נוכחות + סוכן לקוחות + הזמנות שווארמה + מתכוני AI + הגבאי + השומר, Node בלי תלויות",
   "engines": {
     "node": ">=18"
   },
   "main": "server.js",
-  "name": "david-status-bot",
+  "name": "david-combined-server",
   "private": true,
   "scripts": {
     "start": "node server.js"
   },
-  "version": "2.1.0"
+  "version": "1.8.0"
 }
