@@ -5,7 +5,8 @@
 // מתכוני AI של "מתכונים של דוד" תחת /recipes/* (מפתח Gemini של דוד במשתנה סביבה בלבד),
 // הגבאי תחת /gabai/* (סנכרון נתוני בית כנסת לאפליקציית "הגבאי"),
 // השומר תחת /guard/* (התראות חירום קהילתיות לאפליקציית "השומר"),
-// והקאשבק תחת /cashback/* (אפליקציית "קאשבק של דוד" — AliExpress בלבד בגרסה ראשונה) — בדיוק כמו בשרתים המקוריים, בלי לשנות את האפליקציות הקיימות.
+// והקאשבק תחת /cashback/* (אפליקציית "קאשבק של דוד" — AliExpress בלבד בגרסה ראשונה),
+// ובוט טלגרם לקאשבק תחת /telegram/webhook (חדש ב־1.9.4) — בדיוק כמו בשרתים המקוריים, בלי לשנות את האפליקציות הקיימות.
 // אחסון נפרד לכל אפליקציה בתוך DATA_DIR: status/ (data.json + images + videos), barber/ (data.json), family/ (data.json), links/ (data.json), attendance/ (data.json), agent/ (data.json), shawarma/ (data.json), recipes/ (data.json — ספירת מכסת AI יומית בלבד), gabai/ (data.json), guard/ (data.json), cashback/ (data.json).
 'use strict';
 const http = require('http');
@@ -2987,6 +2988,12 @@ async function handleGuard(req, res, url) {
 // מזכה אוטומטית משתמש שהקוד שלו (CB-xxxx) מופיע בשדה תת־המעקב של ההזמנה,
 // ושומר הזמנות בלי שיוך לרשימת "לא משויך" לזיכוי ידני. סנכרון ידני מדף
 // ההגדרות (POST /cashback/setup/sync) או POST /cashback/admin/ae-sync.
+// חדש ב־1.9.4: בוט טלגרם לקאשבק — פרסום מבצעי AliExpress בקבוצה של דוד
+// (הוא שולח לבוט קישור מוצר בצ'אט פרטי, השרת ממיר לקישור שותפים ומפרסם
+// בקבוצה) + התראות פרטיות לדוד בלבד על זיכויים מהסנכרון ועל בקשות משיכה.
+// הטוקן ומזהי הצ'אט רק במשתני סביבה (TELEGRAM_BOT_TOKEN / TELEGRAM_GROUP_ID
+// / TELEGRAM_OWNER_ID); מזהים שנלכדים מה־webhook נשמרים ב־cashback/telegram.json
+// כגיבוי כשמשתנה הסביבה ריק.
 // חדש ב־1.9.2: דף הגדרות פשוט בלי JavaScript (GET /cashback/setup +
 // POST /cashback/setup/save) — כי בדפדפן של דוד כפתורי דף הניהול לא הגיבו.
 // חדש ב־1.9.1: קישור השותפים של דוד + שם פרמטר המעקב נשמרים בהגדרות השרת
@@ -3246,7 +3253,7 @@ function aeParseOrder(o) {
 }
 let aeSyncRunning = false;
 async function aeSyncOrders() {
-  const summary = { configured: aeConfigured(), fetched: 0, credited: 0, updated: 0, removed: 0, unmatched: 0, error: null, at: now() };
+  const summary = { configured: aeConfigured(), fetched: 0, credited: 0, updated: 0, removed: 0, unmatched: 0, creditedAmount: 0, updatedAmount: 0, error: null, at: now() };
   if (!aeConfigured()) { summary.error = 'not_configured'; return summary; }
   if (aeSyncRunning) { summary.error = 'already_running'; return summary; }
   aeSyncRunning = true;
@@ -3287,11 +3294,12 @@ async function aeSyncOrders() {
         cbCredits().push(cr);
         records.push({ orderId: o.orderId, userCode: code, creditId: cr.id, commission: o.commission, state: o.state, statusRaw: o.statusRaw, updatedAt: now() });
         summary.credited++;
+        summary.creditedAmount += cr.creditAmount;
       } else {
         rec.statusRaw = o.statusRaw; rec.updatedAt = now();
         if (o.state === 'completed' && rec.state !== 'completed') {
           const cr = cbCredits().find(c => c.id === rec.creditId);
-          if (cr && cr.status === 'pending') { cr.status = 'available'; summary.updated++; }
+          if (cr && cr.status === 'pending') { cr.status = 'available'; summary.updated++; summary.updatedAmount += cr.creditAmount; }
         }
         rec.state = o.state;
       }
@@ -3301,6 +3309,18 @@ async function aeSyncOrders() {
     st.lastSync = now();
     st.lastResult = { fetched: summary.fetched, credited: summary.credited, updated: summary.updated, removed: summary.removed, unmatched: summary.unmatched, error: null };
     cashbackStore.save();
+    // התראת טלגרם פרטית לדוד על זיכויים שנוצרו/עודכנו (1.9.4) — fire-and-forget,
+    // כשל בהתראה אף פעם לא מפיל את הסנכרון.
+    if (summary.credited > 0 || summary.updated > 0 || summary.removed > 0) {
+      let totalPending = 0;
+      for (const u of cbUsers()) totalPending += cbBalances(u.code).pending;
+      const lines = ['🔔 <b>סנכרון קאשבק הושלם</b>'];
+      if (summary.credited) lines.push('זיכויים חדשים: ' + summary.credited + ' (סה"כ $' + cbRound(summary.creditedAmount) + ')');
+      if (summary.updated) lines.push('זיכויים שעברו לזמין: ' + summary.updated + ' ($' + cbRound(summary.updatedAmount) + ')');
+      if (summary.removed) lines.push('זיכויים שהוסרו (הזמנה בוטלה/הוחזרה): ' + summary.removed);
+      lines.push('סך ממתין כעת: $' + cbRound(totalPending));
+      tgNotifyOwnerAsync(lines.join('\n'));
+    }
     return summary;
   } catch (e) {
     summary.error = String(e.code || e.message || 'ae_error').slice(0, 200);
@@ -3335,6 +3355,205 @@ function cbAeStatusJson() {
     lastSync: st.lastSync || 0,
     lastResult: st.lastResult || null
   };
+}
+
+// ---------- בוט טלגרם לקאשבק (חדש ב־1.9.4) ----------
+// שני תפקידים: (א) פרסום מבצעי AliExpress בקבוצת הטלגרם של דוד — דוד שולח
+// לבוט קישור מוצר בצ'אט פרטי (או מדף ההגדרות), השרת ממיר אותו לקישור
+// שותפים עם מעקב ומפרסם הודעת מבצע בעברית בקבוצה. (ב) התראות פרטיות לדוד
+// בלבד (אף פעם לא לקבוצה): סיכום אחרי סנכרון API שיצר/עדכן זיכויים, והתראה
+// על בקשת משיכה חדשה.
+// הטוקן מגיע רק ממשתנה הסביבה TELEGRAM_BOT_TOKEN — אף פעם לא בקוד, לא
+// בדיסק ולא בשום תשובה. מזהי קבוצה/בעלים: TELEGRAM_GROUP_ID /
+// TELEGRAM_OWNER_ID במשתני סביבה; אם ריקים — משתמשים במזהים שנלכדו מה־
+// webhook (קבוצה: הודעה בקבוצה או הוספת הבוט; בעלים: /start בצ'אט פרטי)
+// ונשמרו ב־cashback/telegram.json.
+const TELEGRAM_BOT_TOKEN = process.env.TELEGRAM_BOT_TOKEN || '';
+const TELEGRAM_GROUP_ID = String(process.env.TELEGRAM_GROUP_ID || '').trim();
+const TELEGRAM_OWNER_ID = String(process.env.TELEGRAM_OWNER_ID || '').trim();
+const TELEGRAM_API_BASE = process.env.TELEGRAM_API_BASE || 'https://api.telegram.org';
+let tgTransport = null; // לבדיקות בלבד: (method, payload) => Promise<result>
+const TG_STATE_FILE = path.join(DATA_DIR, 'cashback', 'telegram.json');
+let tgStateCache = null;
+function tgState() {
+  if (tgStateCache) return tgStateCache;
+  tgStateCache = { groupId: '', ownerId: '' };
+  try {
+    if (fs.existsSync(TG_STATE_FILE)) {
+      const j = JSON.parse(fs.readFileSync(TG_STATE_FILE, 'utf8'));
+      if (j && typeof j === 'object') {
+        if (j.groupId != null) tgStateCache.groupId = String(j.groupId);
+        if (j.ownerId != null) tgStateCache.ownerId = String(j.ownerId);
+      }
+    }
+  } catch (e) { /* קובץ פגום — מתחילים נקי */ }
+  return tgStateCache;
+}
+function tgSaveState() {
+  try {
+    fs.mkdirSync(path.dirname(TG_STATE_FILE), { recursive: true });
+    const tmp = TG_STATE_FILE + '.tmp';
+    fs.writeFileSync(tmp, JSON.stringify(tgState()));
+    fs.renameSync(tmp, TG_STATE_FILE);
+  } catch (e) { console.error('telegram state save failed:', e.message); }
+}
+function tgTokenSet() { return !!TELEGRAM_BOT_TOKEN; }
+function tgGroupId() { return TELEGRAM_GROUP_ID || tgState().groupId || ''; }
+function tgGroupIdSource() { return TELEGRAM_GROUP_ID ? 'env' : (tgState().groupId ? 'stored' : null); }
+function tgOwnerId() { return TELEGRAM_OWNER_ID || tgState().ownerId || ''; }
+function tgOwnerIdSource() { return TELEGRAM_OWNER_ID ? 'env' : (tgState().ownerId ? 'stored' : null); }
+function tgEsc(s) {
+  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+}
+async function tgCall(method, payload) {
+  if (!tgTokenSet()) { const e = new Error('tg_not_configured'); e.code = 'tg_not_configured'; throw e; }
+  if (tgTransport) return tgTransport(method, payload || {});
+  const resp = await fetch(TELEGRAM_API_BASE + '/bot' + TELEGRAM_BOT_TOKEN + '/' + method, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload || {})
+  });
+  let json = null;
+  try { json = await resp.json(); } catch (e) { /* גוף לא JSON */ }
+  if (!json || !json.ok) {
+    const err = new Error('tg_api_error: ' + String((json && json.description) || ('HTTP ' + resp.status)).slice(0, 160));
+    err.code = 'tg_api_error';
+    throw err;
+  }
+  return json.result;
+}
+function tgSend(chatId, text, extra) {
+  return tgCall('sendMessage', Object.assign({ chat_id: chatId, text, parse_mode: 'HTML' }, extra || {}));
+}
+// מצרף פרמטר תת־מעקב (af=CB-xxxx) לקישור, כמו שהאפליקציה עושה.
+function tgAppendSub(link, sub) {
+  if (!link || !sub) return link;
+  const param = cbSettings().trackingParam || 'af';
+  return link + (link.indexOf('?') >= 0 ? '&' : '?') + encodeURIComponent(param) + '=' + encodeURIComponent(sub);
+}
+// המרת קישור מוצר לקישור שותפים עם מעקב:
+// 1) דרך ה־API (aliexpress.affiliate.link.generate) כשהמפתחות מוגדרים.
+// 2) קישור s.click שכבר נדבק — משתמשים בו כמו שהוא.
+// 3) גיבוי: קישור השותפים השמור בהגדרות (מקושר דרך Portals) + af.
+// 4) אם אין כלום — הקישור המקורי.
+async function tgTrackedDealLink(productUrl, sub) {
+  if (aeConfigured()) {
+    try { const l = await aeGenerateLink(productUrl); if (l) return tgAppendSub(l, sub); } catch (e) { /* נופלים לגיבוי */ }
+  }
+  if (/s\.click\.aliexpress\.com/i.test(productUrl)) return tgAppendSub(productUrl, sub);
+  const base = String(cbSettings().affiliateLink || '').trim();
+  if (base) return tgAppendSub(base, sub);
+  return productUrl;
+}
+function tgDealText(title, price, link) {
+  const lines = [];
+  lines.push('🔥 ' + (title ? '<b>' + tgEsc(title) + '</b>' : '<b>מבצע חדש ב־AliExpress!</b>'));
+  if (price) lines.push('💰 מחיר: ' + tgEsc(price));
+  lines.push('🛒 לקנייה: ' + tgEsc(link));
+  return lines.join('\n');
+}
+async function tgPostDeal(opts) {
+  if (!tgTokenSet()) { const e = new Error('tg_not_configured'); e.code = 'tg_not_configured'; throw e; }
+  const groupId = tgGroupId();
+  if (!groupId) { const e = new Error('tg_no_group'); e.code = 'tg_no_group'; throw e; }
+  const link = await tgTrackedDealLink(String(opts.url || '').trim(), opts.sub || '');
+  await tgSend(groupId, tgDealText(opts.title, opts.price, link), {
+    reply_markup: { inline_keyboard: [[{ text: '🛒 לקנייה', url: link }]] }
+  });
+  return link;
+}
+// התראה פרטית לדוד בלבד. מחזיר true/false, אף פעם לא זורק.
+async function tgNotifyOwner(text) {
+  try {
+    if (!tgTokenSet()) return false;
+    const owner = tgOwnerId();
+    if (!owner) return false;
+    await tgSend(owner, text);
+    return true;
+  } catch (e) {
+    console.error('telegram notify failed:', e.message);
+    return false;
+  }
+}
+function tgNotifyOwnerAsync(text) { tgNotifyOwner(text).catch(() => {}); }
+function tgStatusJson() {
+  return {
+    ok: true,
+    tokenSet: tgTokenSet(),
+    groupId: tgGroupId() || null,
+    groupIdSource: tgGroupIdSource(),
+    ownerIdSet: !!tgOwnerId(),
+    ownerIdSource: tgOwnerIdSource()
+  };
+}
+function tgObserveGroup(chatId) {
+  const st = tgState();
+  const id = String(chatId);
+  if (id && st.groupId !== id) { st.groupId = id; tgSaveState(); }
+}
+function tgErrorHe(e) {
+  const code = String((e && e.code) || '');
+  if (code === 'tg_not_configured') return 'הבוט לא מוגדר בשרת — חסר משתנה הסביבה TELEGRAM_BOT_TOKEN ב־Render.';
+  if (code === 'tg_no_group') return 'לא ידוע מזהה הקבוצה — הוסף את הבוט לקבוצה ושלח בה הודעה, או הגדר TELEGRAM_GROUP_ID ב־Render.';
+  if (code === 'tg_no_owner') return 'לא ידוע המזהה שלך — שלח לבוט /start בצ\'אט פרטי, או הגדר TELEGRAM_OWNER_ID ב־Render.';
+  return 'טלגרם החזיר שגיאה: ' + String((e && e.message) || 'unknown').slice(0, 200);
+}
+// טיפול בעדכון אחד מה־webhook. מזהי צ'אט/משתמש מאומתים מול המוגדר לפני
+// כל פעולה; עדכונים מזרים לא מוכרים מתעלמים בשקט.
+async function tgHandleUpdate(upd) {
+  if (!upd || typeof upd !== 'object') return;
+  // הבוט נוסף לקבוצה/שונה הסטטוס שלו בה — לוכדים את מזהה הקבוצה
+  const mc = upd.my_chat_member;
+  if (mc && mc.chat && (mc.chat.type === 'group' || mc.chat.type === 'supergroup')) {
+    tgObserveGroup(mc.chat.id);
+    return;
+  }
+  const msg = upd.message || upd.channel_post;
+  if (!msg || !msg.chat) return;
+  const chat = msg.chat;
+  if (chat.type === 'group' || chat.type === 'supergroup') { tgObserveGroup(chat.id); return; }
+  if (chat.type !== 'private') return;
+  const fromId = msg.from && msg.from.id != null ? String(msg.from.id) : '';
+  const text = String(msg.text || '');
+  if (/^\/start\b/.test(text)) {
+    // שומרים את מזהה הבעלים מה־/start הראשון (גיבוי כש־TELEGRAM_OWNER_ID ריק)
+    if (fromId) {
+      const st = tgState();
+      if (st.ownerId !== fromId) { st.ownerId = fromId; tgSaveState(); }
+    }
+    if (tgTokenSet() && fromId) {
+      await tgSend(chat.id,
+        'שלום! 👋 המזהה שלך בטלגרם הוא: <code>' + tgEsc(fromId) + '</code>\n\n' +
+        'כדי לפרסם מבצע בקבוצה: שלח לי כאן קישור למוצר ב־AliExpress, ואני אהפוך אותו לקישור שותפים ואפרסם בקבוצה.\n' +
+        'אפשר להוסיף שורות: שורה ראשונה = שם המבצע, שורה שנייה = מחיר.');
+    }
+    return;
+  }
+  // פרסום מבצע — רק מהבעלים
+  const owner = tgOwnerId();
+  if (!owner || !fromId || fromId !== String(owner)) return;
+  const urlMatch = text.match(/https?:\/\/\S+/);
+  if (!urlMatch) {
+    if (tgTokenSet()) await tgSend(chat.id, 'שלח לי קישור למוצר ב־AliExpress ואפרסם אותו בקבוצה. אפשר להוסיף שם מבצע ומחיר בשורות נפרדות.');
+    return;
+  }
+  const productUrl = urlMatch[0];
+  const rest = text.replace(productUrl, '');
+  const lines = rest.split('\n').map(s => s.trim()).filter(Boolean);
+  const link = await tgPostDeal({ url: productUrl, title: lines[0] || '', price: lines[1] || '' });
+  if (tgTokenSet()) await tgSend(chat.id, 'פורסם ✓\n' + tgEsc(link));
+}
+// POST /telegram/webhook — תמיד עונים 200 כדי שטלגרם לא ינסה שוב ושוב.
+async function handleTelegramWebhook(req, res) {
+  try {
+    const raw = await readRawBody(req, MAX_BODY_CASHBACK);
+    let upd = null;
+    try { upd = JSON.parse(raw); } catch (e) { /* גוף לא תקין — מתעלמים */ }
+    if (upd) {
+      try { await tgHandleUpdate(upd); } catch (e) { console.error('telegram webhook error:', e.message); }
+    }
+  } catch (e) { /* גם גוף ענק — עונים 200 */ }
+  return sendJson(res, 200, { ok: true });
 }
 
 const CB_ADMIN_HTML = `<!DOCTYPE html>
@@ -3537,6 +3756,77 @@ ${(() => { const st = cbAeSyncState(); return st.lastSync ? '<p class="small">ס
 <button type="submit">צור קישור שותפים (בדיקה)</button>
 </form>
 </div>
+<div class="card">
+<h2 style="font-size:19px;margin-top:0">בוט טלגרם 📣</h2>
+${tgTokenSet()
+    ? '<p>הבוט <b>מוגדר</b> ✓ — הטוקן נמצא בשרת.</p>'
+    : '<p>הבוט <b>לא מוגדר</b> ✗ — חסר משתנה הסביבה TELEGRAM_BOT_TOKEN ב־Render.</p>'}
+${(() => {
+  const g = tgGroupId();
+  const gs = tgGroupIdSource();
+  const gLine = g
+    ? '<p class="small">מזהה קבוצה: <span dir="ltr">' + cbEscapeHtml(g) + '</span> (' + (gs === 'env' ? 'ממשתנה סביבה' : 'נלכד מהקבוצה') + ')</p>'
+    : '<p class="small">מזהה קבוצה: עדיין לא ידוע — הוסף את הבוט לקבוצה ושלח בה הודעה אחת, או הגדר TELEGRAM_GROUP_ID ב־Render.</p>';
+  const oLine = tgOwnerId()
+    ? '<p class="small">המזהה שלך: מוגדר ✓ (' + (tgOwnerIdSource() === 'env' ? 'ממשתנה סביבה' : 'נלכד מ־/start') + ')</p>'
+    : '<p class="small">המזהה שלך: עדיין לא ידוע — שלח לבוט /start בצ\'אט פרטי, או הגדר TELEGRAM_OWNER_ID ב־Render.</p>';
+  return gLine + oLine;
+})()}
+<form method="POST" action="/cashback/setup/tg-post">
+<label>קוד ניהול:
+<input type="password" name="adminCode" autocomplete="off">
+</label>
+<label>קישור מוצר ב־AliExpress:
+<input type="text" name="url" dir="ltr" placeholder="https://www.aliexpress.com/item/...">
+</label>
+<label>שם המבצע (לא חובה):
+<input type="text" name="title">
+</label>
+<label>מחיר (לא חובה, למשל $12.99):
+<input type="text" name="price">
+</label>
+<button type="submit">פרסם מבצע בקבוצה</button>
+</form>
+<form method="POST" action="/cashback/setup/tg-test">
+<label>קוד ניהול:
+<input type="password" name="adminCode" autocomplete="off">
+</label>
+<button type="submit">שלח הודעת בדיקה לקבוצה</button>
+</form>
+<form method="POST" action="/cashback/setup/tg-test-owner">
+<label>קוד ניהול:
+<input type="password" name="adminCode" autocomplete="off">
+</label>
+<button type="submit">שלח התראת בדיקה אליי</button>
+</form>
+<form method="POST" action="/cashback/setup/tg-webhook">
+<label>קוד ניהול:
+<input type="password" name="adminCode" autocomplete="off">
+</label>
+<label>כתובת השרת (לחיבור ה־webhook):
+<input type="text" name="baseUrl" dir="ltr" value="${cbEscapeHtml(process.env.RENDER_EXTERNAL_URL || '')}" placeholder="https://david-combined.onrender.com">
+</label>
+<button type="submit">חבר את ה־webhook לכתובת הזו</button>
+</form>
+<p class="small">ה־webhook נדרש כדי שהבוט יקבל את ההודעות שאתה שולח לו.
+לוחצים עליו פעם אחת אחרי שמגדירים את הטוקן ב־Render.</p>
+</div>
+</body></html>`;
+}
+function cbTgResultHtml(ok, title, innerHtml) {
+  return `<!DOCTYPE html>
+<html lang="he" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${cbEscapeHtml(title)} — קאשבק</title>
+<style>
+body{font-family:Arial,sans-serif;background:#121212;color:#F5F5F5;margin:16px;line-height:1.6}
+.ok{color:#A5D6A7;font-size:24px}.err{color:#EF9A9A;font-size:22px}
+.card{background:#1A1A1A;border:1px solid #333;border-radius:10px;padding:14px;margin-top:12px;max-width:640px;word-break:break-all}
+a{color:#FFD54F}
+</style></head><body>
+<p class="${ok ? 'ok' : 'err'}">${cbEscapeHtml(title)}</p>
+<div class="card">${innerHtml}</div>
+<p><a href="/cashback/setup">חזרה לטופס ההגדרות</a></p>
 </body></html>`;
 }
 function cbSetupSyncResultHtml(r) {
@@ -3635,6 +3925,12 @@ async function handleCashback(req, res, url) {
       return sendJson(res, 200, cbAeStatusJson());
     }
 
+    // מצב בוט הטלגרם (1.9.4) — לניהול בלבד. לעולם לא כולל את הטוקן.
+    if (req.method === 'GET' && p === '/cashback/telegram-status') {
+      if (!cbAdminOk(req, null, url)) return sendJson(res, 403, { error: 'קוד ניהול שגוי' });
+      return sendJson(res, 200, tgStatusJson());
+    }
+
     if (req.method === 'GET' && p === '/cashback/admin') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(CB_ADMIN_HTML);
@@ -3719,6 +4015,91 @@ async function handleCashback(req, res, url) {
       }
     }
 
+    // פרסום מבצע בקבוצת הטלגרם דרך טופס בלי JavaScript (1.9.4)
+    if (req.method === 'POST' && p === '/cashback/setup/tg-post') {
+      const form = cbParseForm(await readRawBody(req, MAX_BODY_CASHBACK));
+      if (!cbAdminOk(req, { adminCode: form.adminCode }, url)) {
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbSetupErrorHtml('קוד ניהול שגוי', 'הקוד שהוקלד לא נכון, והמבצע לא פורסם.'));
+      }
+      const dealUrl = String(form.url || '').trim();
+      if (!/^https?:\/\//i.test(dealUrl) || dealUrl.length > 2000) {
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbTgResultHtml(false, 'הקישור לא תקין', '<p>קישור המוצר צריך להתחיל ב־http. המבצע לא פורסם.</p>'));
+      }
+      try {
+        const link = await tgPostDeal({ url: dealUrl, title: cleanText(form.title, 120), price: cleanText(form.price, 40) });
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbTgResultHtml(true, 'המבצע פורסם בקבוצה ✓', '<p>הקישור שפורסם:</p><p dir="ltr">' + cbEscapeHtml(link) + '</p>'));
+      } catch (e) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbTgResultHtml(false, 'הפרסום לא הצליח', '<p>' + cbEscapeHtml(tgErrorHe(e)) + '</p>'));
+      }
+    }
+
+    // הודעת בדיקה לקבוצת הטלגרם, בטופס בלי JavaScript (1.9.4)
+    if (req.method === 'POST' && p === '/cashback/setup/tg-test') {
+      const form = cbParseForm(await readRawBody(req, MAX_BODY_CASHBACK));
+      if (!cbAdminOk(req, { adminCode: form.adminCode }, url)) {
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbSetupErrorHtml('קוד ניהול שגוי', 'הקוד שהוקלד לא נכון.'));
+      }
+      try {
+        if (!tgTokenSet()) { const e = new Error('tg_not_configured'); e.code = 'tg_not_configured'; throw e; }
+        const g = tgGroupId();
+        if (!g) { const e = new Error('tg_no_group'); e.code = 'tg_no_group'; throw e; }
+        await tgSend(g, '💸 הודעת בדיקה מקאשבק של דוד — הבוט מחובר לקבוצה ✓');
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbTgResultHtml(true, 'הודעת הבדיקה נשלחה לקבוצה ✓', '<p>בדוק בקבוצה שההודעה הגיעה.</p>'));
+      } catch (e) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbTgResultHtml(false, 'השליחה לא הצליחה', '<p>' + cbEscapeHtml(tgErrorHe(e)) + '</p>'));
+      }
+    }
+
+    // התראת בדיקה פרטית לדוד, בטופס בלי JavaScript (1.9.4)
+    if (req.method === 'POST' && p === '/cashback/setup/tg-test-owner') {
+      const form = cbParseForm(await readRawBody(req, MAX_BODY_CASHBACK));
+      if (!cbAdminOk(req, { adminCode: form.adminCode }, url)) {
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbSetupErrorHtml('קוד ניהול שגוי', 'הקוד שהוקלד לא נכון.'));
+      }
+      try {
+        if (!tgTokenSet()) { const e = new Error('tg_not_configured'); e.code = 'tg_not_configured'; throw e; }
+        if (!tgOwnerId()) { const e = new Error('tg_no_owner'); e.code = 'tg_no_owner'; throw e; }
+        const sent = await tgNotifyOwner('🔔 התראת בדיקה מקאשבק של דוד — ההתראות הפרטיות עובדות ✓');
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(sent
+          ? cbTgResultHtml(true, 'התראת הבדיקה נשלחה אליך ✓', '<p>בדוק בצ\'אט הפרטי עם הבוט שההתראה הגיעה.</p>')
+          : cbTgResultHtml(false, 'השליחה לא הצליחה', '<p>טלגרם לא קיבל את ההודעה. בדוק שהתחלת שיחה עם הבוט (לחצת /start).</p>'));
+      } catch (e) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbTgResultHtml(false, 'השליחה לא הצליחה', '<p>' + cbEscapeHtml(tgErrorHe(e)) + '</p>'));
+      }
+    }
+
+    // חיבור ה־webhook של הבוט לשרת הזה, בטופס בלי JavaScript (1.9.4)
+    if (req.method === 'POST' && p === '/cashback/setup/tg-webhook') {
+      const form = cbParseForm(await readRawBody(req, MAX_BODY_CASHBACK));
+      if (!cbAdminOk(req, { adminCode: form.adminCode }, url)) {
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbSetupErrorHtml('קוד ניהול שגוי', 'הקוד שהוקלד לא נכון.'));
+      }
+      const base = String(form.baseUrl || process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
+      if (!/^https:\/\//i.test(base) || base.length > 300) {
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbTgResultHtml(false, 'כתובת לא תקינה', '<p>כתובת השרת צריכה להתחיל ב־https. ה־webhook לא חובר.</p>'));
+      }
+      try {
+        await tgCall('setWebhook', { url: base + '/telegram/webhook', drop_pending_updates: false });
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbTgResultHtml(true, 'ה־webhook חובר ✓', '<p>הבוט יקבל מעכשיו את ההודעות שתשלח לו. הכתובת שנרשמה:</p><p dir="ltr">' + cbEscapeHtml(base + '/telegram/webhook') + '</p>'));
+      } catch (e) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbTgResultHtml(false, 'חיבור ה־webhook לא הצליח', '<p>' + cbEscapeHtml(tgErrorHe(e)) + '</p>'));
+      }
+    }
+
     if (req.method === 'POST' && p === '/cashback/register') {
       const body = await readBody(req, MAX_BODY_CASHBACK);
       const name = cleanText(body.name, 60);
@@ -3764,6 +4145,9 @@ async function handleCashback(req, res, url) {
       const w = { id: uid(), userCode: u.code, amount, method: cleanText(body.method, 20) || 'bit', status: 'pending', createdAt: now(), paidAt: 0 };
       cbWithdrawals().push(w);
       cashbackStore.save();
+      // התראת טלגרם פרטית לדוד על בקשת משיכה חדשה (1.9.4) — fire-and-forget,
+      // כשל בהתראה אף פעם לא מפיל את בקשת המשיכה.
+      tgNotifyOwnerAsync('💸 <b>בקשת משיכה חדשה</b>\nמשתמש: ' + tgEsc(u.name) + ' (' + u.code + ')\nסכום: $' + amount + '\nאמצעי תשלום: ' + tgEsc(w.method));
       return sendJson(res, 200, { ok: true, withdrawal: { id: w.id, amount: w.amount, method: w.method, status: w.status, createdAt: w.createdAt }, balances: cbBalances(u.code) });
     }
 
@@ -3876,7 +4260,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.9.3',
+      version: '1.9.4',
       services: [
         { name: 'statusone', version: '1.8.0', basePath: '/' },
         { name: 'barber-queue', version: '1.0.0', basePath: '/api' },
@@ -3889,7 +4273,8 @@ const server = http.createServer(async (req, res) => {
         { name: 'gabai', version: '1.0.0', basePath: '/gabai' },
         { name: 'guard', version: '1.0.0', basePath: '/guard' },
         { name: 'cashback', version: '1.1.0', basePath: '/cashback' },
-        { name: 'aeApiAgent', version: '1.0.0', basePath: '/cashback' }
+        { name: 'aeApiAgent', version: '1.0.0', basePath: '/cashback' },
+        { name: 'telegramBot', version: '1.0.0', basePath: '/telegram' }
       ],
       family: 'ok',
       links: 'ok',
@@ -3900,6 +4285,7 @@ const server = http.createServer(async (req, res) => {
       guard: 'ok',
       cashback: 'ok',
       aeApiAgent: (process.env.AE_APP_KEY && process.env.AE_APP_SECRET) ? 'ok' : 'not-configured',
+      telegramBot: tgTokenSet() ? 'ok' : 'not-configured',
       recipesAi: GEMINI_API_KEY ? 'ok' : 'not-configured',
       smsProvider: SMS_PROVIDER,
       ownerConfigured: !!(OWNER_PHONE && validPhone(OWNER_PHONE)),
@@ -3916,14 +4302,17 @@ const server = http.createServer(async (req, res) => {
   if (p === '/recipes' || p.startsWith('/recipes/')) return handleRecipesAi(req, res, url);
   if (p === '/gabai' || p.startsWith('/gabai/')) return handleGabai(req, res, url);
   if (p === '/guard' || p.startsWith('/guard/')) return handleGuard(req, res, url);
+  if (p === '/telegram/webhook') return handleTelegramWebhook(req, res, url);
   if (p === '/cashback' || p.startsWith('/cashback/')) return handleCashback(req, res, url);
   return handleStatus(req, res, url);
 });
 
 if (require.main === module) {
-  server.listen(PORT, () => console.log('שרת משולב (StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress + שעון נוכחות + סוכן לקוחות + הזמנות שווארמה + מתכוני AI + הגבאי + השומר + קאשבק) — מאזין על פורט ' + server.address().port + ' (SMS: ' + SMS_PROVIDER + ', RecipesAI: ' + (GEMINI_API_KEY ? 'ok' : 'not-configured') + ')'));
+  server.listen(PORT, () => console.log('שרת משולב (StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress + שעון נוכחות + סוכן לקוחות + הזמנות שווארמה + מתכוני AI + הגבאי + השומר + קאשבק + בוט טלגרם) — מאזין על פורט ' + server.address().port + ' (SMS: ' + SMS_PROVIDER + ', RecipesAI: ' + (GEMINI_API_KEY ? 'ok' : 'not-configured') + ', Telegram: ' + (tgTokenSet() ? 'ok' : 'not-configured') + ')'));
 }
 module.exports = { server, cashbackStore, handleCashback, cbImportCsv, cbParseCsv, cbBalances, cbMapColumns, cbNormCode, aeCall, aeSign, aeSyncOrders, aeGenerateLink, aeFindSubCode, aeConfigured, cbAeStatusJson,
+  tgCall, tgSend, tgNotifyOwner, tgPostDeal, tgTrackedDealLink, tgStatusJson, tgState, tgGroupId, tgOwnerId, tgTokenSet, handleTelegramWebhook,
+  __setTgTransport: (fn) => { tgTransport = fn; },
   __setAeTransport: (fn) => { aeTransport = fn; }, statusStore, barberStore, familyStore, linksStore, attendanceStore, agentStore, shawarmaStore, recipesStore, gabaiStore, guardStore, handleGuard, haversineKm, guardAlertActive, GUARD_ALERT_TTL_MS, GUARD_COOLDOWN_MS, handleGabai, gabaiLineKey, gabaiPublicData, gabaiPublicView, gabaiStripAliyahLine, gabaiCheckAdmin, normalizePhone, validPhone, feedFor, viewsFor, STATUS_TTL_MS, isOwnerPhone, isOwnerUser, isAdminBlocked,
   handleRecipesAi, recipesUsedToday, recipesPromptText, recipesGeminiBody, RECIPES_DAILY_LIMIT,
   __setGeminiTransport: (fn) => { geminiTransport = fn; },
