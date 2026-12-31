@@ -3847,6 +3847,16 @@ function tgAutoDealSetEnabled(on) {
   try { cashbackStore.save(); } catch (_) {}
   return tgAutoDealStatusJson();
 }
+// שינוי המכסה היומית מדף ההגדרות (1.9.9): נחתך תמיד לטווח 1–24,
+// ערך לא־מספרי נופל לברירת המחדל. נשמר ב־store כמו שאר המצב.
+function tgAutoDealSetLimit(n) {
+  const st = tgAutoDealState();
+  let v = parseInt(n, 10);
+  if (!isFinite(v)) v = TG_DEAL_DEFAULT_LIMIT;
+  st.dailyLimit = Math.min(24, Math.max(1, v));
+  try { cashbackStore.save(); } catch (_) {}
+  return tgAutoDealStatusJson();
+}
 function tgAutoDealSkipHe(r) {
   if (r && r.error === 'tg_rate_limited') return 'טלגרם הגביל זמנית את השליחה (429). לא פורסם כלום — נסה שוב מאוחר יותר.';
   const s = r && r.skipped;
@@ -4140,8 +4150,17 @@ ${(() => {
 <input type="hidden" name="enabled" value="${tgAutoDealState().enabled ? '0' : '1'}">
 <button type="submit">${tgAutoDealState().enabled ? 'כבה פרסום אוטומטי' : 'הפעל פרסום אוטומטי'}</button>
 </form>
+<form method="POST" action="/cashback/setup/autodeal-limit">
+<label>קוד ניהול:
+<input type="password" name="adminCode" autocomplete="off">
+</label>
+<label>מבצעים ביום:
+<input type="number" name="limit" min="1" max="24" value="${tgAutoDealState().dailyLimit}">
+</label>
+<button type="submit">שמור מכסה יומית</button>
+</form>
 <p class="small">איך זה עובד: הבוט מושך מוצרים חמים מ־AliExpress ומפרסם לבד
-בקבוצה, עד ${cbEscapeHtml(TG_DEAL_DEFAULT_LIMIT)} מבצעים ביום, רק בין 09:00 ל־21:00.
+בקבוצה, עד ${cbEscapeHtml(tgAutoDealState().dailyLimit)} מבצעים ביום, רק בין 09:00 ל־21:00.
 אותו מוצר לא מתפרסם שוב תוך 30 יום. הכפתור הידני מפרסם מיד מבצע אחד —
 גם מחוץ לשעות וגם כשהפרסום האוטומטי כבוי.</p>
 </div>
@@ -4468,6 +4487,19 @@ async function handleCashback(req, res, url) {
         '<p>מעכשיו הבוט ' + (on ? 'יפרסם לבד מבצעים חמים בקבוצה, עד ' + cbEscapeHtml(a.dailyLimit) + ' ביום, בין 09:00 ל־21:00.' : 'לא יפרסם מבצעים לבד. כפתור הפרסום הידני עדיין עובד.') + '</p>'));
     }
 
+    // מבצעים אוטומטיים: שינוי המכסה היומית מדף ההגדרות (1.9.9) — בלי קוד ובלי GitHub
+    if (req.method === 'POST' && p === '/cashback/setup/autodeal-limit') {
+      const form = cbParseForm(await readRawBody(req, MAX_BODY_CASHBACK));
+      if (!cbAdminOk(req, { adminCode: form.adminCode }, url)) {
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbSetupErrorHtml('קוד ניהול שגוי', 'הקוד שהוקלד לא נכון, והמכסה לא השתנתה.'));
+      }
+      const a = tgAutoDealSetLimit(form.limit);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(cbTgResultHtml(true, 'המכסה היומית נשמרה ✓',
+        '<p>מעכשיו הבוט יפרסם לבד עד ' + cbEscapeHtml(a.dailyLimit) + ' מבצעים ביום, בין 09:00 ל־21:00. (פורסמו היום עד עכשיו: ' + cbEscapeHtml(a.postedToday) + ')</p>'));
+    }
+
     if (req.method === 'POST' && p === '/cashback/register') {
       const body = await readBody(req, MAX_BODY_CASHBACK);
       const name = cleanText(body.name, 60);
@@ -4628,7 +4660,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.9.8',
+      version: '1.9.9',
       services: [
         { name: 'statusone', version: '1.8.0', basePath: '/' },
         { name: 'barber-queue', version: '1.0.0', basePath: '/api' },
@@ -4692,7 +4724,7 @@ if (require.main === module) {
 module.exports = { server, cashbackStore, handleCashback, cbImportCsv, cbParseCsv, cbBalances, cbMapColumns, cbNormCode, aeCall, aeSign, aeSyncOrders, aeGenerateLink, aeFindSubCode, aeConfigured, cbAeStatusJson,
   aeStartAutoSync, aeStopAutoSync, aeAutoSyncTick, aeAutoSyncState, aeSyncIntervalHours, AE_FIRST_SYNC_DELAY_MS,
   tgCall, tgSend, tgNotifyOwner, tgPostDeal, tgTrackedDealLink, tgStatusJson, tgState, tgGroupId, tgOwnerId, tgTokenSet, handleTelegramWebhook,
-  aeFetchHotProducts, aeExtractProductArray, tgAutoDealState, tgAutoDealStatusJson, tgPostOneAutoDeal, tgAutoDealTick, tgStartAutoDeals, tgStopAutoDeals, tgAutoDealSetEnabled, TG_DEAL_TICK_MS, TG_DEAL_FIRST_DELAY_MS,
+  aeFetchHotProducts, aeExtractProductArray, tgAutoDealState, tgAutoDealStatusJson, tgPostOneAutoDeal, tgAutoDealTick, tgStartAutoDeals, tgStopAutoDeals, tgAutoDealSetEnabled, tgAutoDealSetLimit, TG_DEAL_TICK_MS, TG_DEAL_FIRST_DELAY_MS,
   __setAutoDealNow: (fn) => { tgDealNowFn = (typeof fn === 'function') ? fn : () => Date.now(); },
   __setTgTransport: (fn) => { tgTransport = fn; },
   __setAeTransport: (fn) => { aeTransport = fn; }, statusStore, barberStore, familyStore, linksStore, attendanceStore, agentStore, shawarmaStore, recipesStore, gabaiStore, guardStore, handleGuard, haversineKm, guardAlertActive, GUARD_ALERT_TTL_MS, GUARD_COOLDOWN_MS, handleGabai, gabaiLineKey, gabaiPublicData, gabaiPublicView, gabaiStripAliyahLine, gabaiCheckAdmin, normalizePhone, validPhone, feedFor, viewsFor, STATUS_TTL_MS, isOwnerPhone, isOwnerUser, isAdminBlocked,

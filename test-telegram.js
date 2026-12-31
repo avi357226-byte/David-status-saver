@@ -85,7 +85,7 @@ function orderListResponse(orders) {
     const base = await listen(mod);
     try {
       let r = await get(base, '/health');
-      check('health 1.9.8 + telegramBot not-configured', r.json.version === '1.9.8' && r.json.telegramBot === 'not-configured' && r.json.services.some(s => s.name === 'telegramBot'), JSON.stringify(r.json.version) + '/' + r.json.telegramBot);
+      check('health 1.9.9 + telegramBot not-configured', r.json.version === '1.9.9' && r.json.telegramBot === 'not-configured' && r.json.services.some(s => s.name === 'telegramBot'), JSON.stringify(r.json.version) + '/' + r.json.telegramBot);
       r = await get(base, '/cashback/telegram-status');
       check('telegram-status בלי קוד ניהול → 403', r.status === 403);
       r = await get(base, '/cashback/telegram-status?admin=test-admin');
@@ -387,6 +387,41 @@ function orderListResponse(orders) {
       const okPage = await postForm(base, '/cashback/setup/autodeal-now', { adminCode: 'test-admin' });
       check('חלק ה: אחרי ה־429 הפרסום מתאושש', okPage.status === 200 && sendsTo(calls, '-100222333').length === 1 && mod.tgAutoDealState().posted.length === 1, okPage.text.slice(0, 160));
     } finally { await close(mod); mod.__setAutoDealNow(null); }
+  }
+
+  // ---------- חלק ו: שינוי המכסה היומית מדף ההגדרות (1.9.9) ----------
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-f-'));
+    const mod = freshServer(dir, { token: true, groupId: '-100222333', ownerId: '555' });
+    const base = await listen(mod);
+    try {
+      // הטופס קיים בכרטיס המבצעים האוטומטיים, ממולא בברירת המחדל
+      const page = await getText(base, '/cashback/setup');
+      check('חלק ו: הכרטיס מכיל טופס מכסה יומית', page.text.includes('/cashback/setup/autodeal-limit') && page.text.includes('name="limit"'));
+      check('חלק ו: שדה המכסה ממולא בברירת המחדל 4', page.text.includes('name="limit"') && page.text.includes('value="4"'));
+      check('חלק ו: מצב התחלתי — dailyLimit=4', mod.tgAutoDealState().dailyLimit === 4 && mod.tgAutoDealSetLimit, 'limit=' + mod.tgAutoDealState().dailyLimit);
+
+      // שמירת מכסה חדשה עם קוד ניהול נכון
+      const savePage = await postForm(base, '/cashback/setup/autodeal-limit', { adminCode: 'test-admin', limit: '8' });
+      check('חלק ו: שמירת מכסה 8 — דף אישור', savePage.status === 200 && savePage.text.includes('המכסה היומית נשמרה') && savePage.text.includes('עד 8 מבצעים'), savePage.text.slice(0, 200));
+      check('חלק ו: המצב התעדכן ונשמר ב־store (8)', mod.tgAutoDealState().dailyLimit === 8 && mod.cashbackStore.data.autoDeals.dailyLimit === 8);
+      let r = await get(base, '/cashback/telegram-status?admin=test-admin');
+      check('חלק ו: telegram-status מראה dailyLimit=8', !!r.json.autoDeals && r.json.autoDeals.dailyLimit === 8, JSON.stringify(r.json.autoDeals));
+      const page8 = await getText(base, '/cashback/setup');
+      check('חלק ו: הכרטיס מראה "מתוך 8" והשדה ממולא 8', page8.text.includes('פורסמו היום: 0 מתוך 8') && page8.text.includes('value="8"'), page8.text.slice(page8.text.indexOf('מבצעים אוטומטיים'), page8.text.indexOf('מבצעים אוטומטיים') + 700));
+
+      // קוד ניהול שגוי → 403, והמכסה לא משתנה
+      const badPage = await postForm(base, '/cashback/setup/autodeal-limit', { adminCode: 'wrong', limit: '3' });
+      check('חלק ו: קוד שגוי → 403 והמכסה נשארה 8', badPage.status === 403 && mod.tgAutoDealState().dailyLimit === 8, 'status=' + badPage.status);
+
+      // חיתוך לטווח 1–24
+      const lowPage = await postForm(base, '/cashback/setup/autodeal-limit', { adminCode: 'test-admin', limit: '0' });
+      check('חלק ו: ערך 0 נחתך ל־1', lowPage.status === 200 && mod.tgAutoDealState().dailyLimit === 1, 'limit=' + mod.tgAutoDealState().dailyLimit);
+      const highPage = await postForm(base, '/cashback/setup/autodeal-limit', { adminCode: 'test-admin', limit: '99' });
+      check('חלק ו: ערך 99 נחתך ל־24', highPage.status === 200 && mod.tgAutoDealState().dailyLimit === 24, 'limit=' + mod.tgAutoDealState().dailyLimit);
+      const page24 = await getText(base, '/cashback/setup');
+      check('חלק ו: הכרטיס מראה "מתוך 24" אחרי החיתוך', page24.text.includes('פורסמו היום: 0 מתוך 24'));
+    } finally { await close(mod); }
   }
 
   console.log('\nתוצאה: ' + pass + ' עברו, ' + fail + ' נכשלו');
