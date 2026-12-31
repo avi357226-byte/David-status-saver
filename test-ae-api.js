@@ -69,7 +69,7 @@ function orderListResponse(orders) {
     const base = await listen(mod);
     try {
       let r = await get(base, '/health');
-      check('health 1.9.5 + aeApiAgent not-configured', r.json.version === '1.9.5' && r.json.aeApiAgent === 'not-configured' && r.json.services.some(s => s.name === 'aeApiAgent'));
+      check('health 1.9.6 + aeApiAgent not-configured', r.json.version === '1.9.6' && r.json.aeApiAgent === 'not-configured' && r.json.services.some(s => s.name === 'aeApiAgent'));
       r = await get(base, '/cashback/api-status?admin=test-admin');
       check('api-status בלי מפתחות: configured=false', r.status === 200 && r.json.configured === false && r.json.error === 'not_configured' && r.json.ok === false, JSON.stringify(r.json));
       r = await get(base, '/cashback/api-status');
@@ -197,6 +197,79 @@ function orderListResponse(orders) {
         check('last-error.json הוא ה־error_response הגולמי', parsed.sub_msg === SUB && parsed.code === '27' && parsed.sub_code === 'isv.invalid-signature', raw.slice(0, 200));
         check('last-error.json לא מכיל את הסוד', !raw.includes(SECRET_TEST));
       }
+    } finally { await close(mod); }
+  }
+
+  // ---------- חלק ד: פרמטר status חובה + מיזוג ודה־דופ (1.9.6) ----------
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ae-test-d-'));
+    const mod = freshServer(dir, true);
+    const base = await listen(mod);
+    try {
+      let r = await post(base, '/cashback/register', { name: 'בודק', phone: '0501234567' });
+      const code = r.json.user.code, token = r.json.token;
+      check('חלק ד: נרשם CB-1001', code === 'CB-1001', JSON.stringify(r.json));
+
+      const calls = [];
+      let signOkD = true;
+      mod.__setAeTransport(async (url, bodyStr) => {
+        const params = Object.fromEntries(new URLSearchParams(bodyStr));
+        const sign = params.sign; delete params.sign;
+        let baseStr = '';
+        for (const k of Object.keys(params).sort()) baseStr += k + params[k];
+        if (crypto.createHmac('sha256', SECRET_TEST).update(baseStr).digest('hex').toUpperCase() !== sign) signOkD = false;
+        if (params.method !== 'aliexpress.affiliate.order.list') return orderListResponse([]);
+        calls.push({ status: params.status, page_no: params.page_no });
+        if (params.status === 'Payment Completed') {
+          if (params.page_no === '1') {
+            const fifty = [];
+            for (let i = 1; i <= 50; i++) fifty.push({ order_id: 'PC-' + String(i).padStart(3, '0'), order_amount: '10.00', estimated_commission: 1, order_status: 'Payment Completed' });
+            return orderListResponse(fifty);
+          }
+          return orderListResponse([
+            { order_id: 'PC-051', order_amount: '10.00', estimated_commission: 1, order_status: 'Payment Completed' },
+            { order_id: 'P1', order_amount: '20.00', paid_commission: 10, order_status: 'Payment Completed', sub_id: 'CB-1001' },
+            { order_id: 'DUP1', order_amount: '40.00', paid_commission: 20, order_status: 'Payment Completed', sub_id: 'CB-1001' }
+          ]);
+        }
+        if (params.status === 'Buyer confirmed receipt') {
+          return orderListResponse([
+            { order_id: 'B1', order_amount: '16.00', paid_commission: 8, sub_id: 'CB-1001' },
+            { order_id: 'B2', order_amount: '12.00', paid_commission: 6, order_status: 'Completed settlement', sub_id: 'CB-1001' }
+          ]);
+        }
+        if (params.status === 'Completed settlement') {
+          return orderListResponse([
+            { order_id: 'C1', order_amount: '24.00', paid_commission: 12, sub_id: 'CB-1001' },
+            { order_id: 'DUP1', order_amount: '40.00', paid_commission: 20, order_status: 'Completed settlement', sub_id: 'CB-1001' }
+          ]);
+        }
+        return orderListResponse([]);
+      });
+
+      r = await post(base, '/cashback/admin/ae-sync', {}, ADMIN);
+      check('חלק ד: fetched=56 אחרי מיזוג ודה־דופ', r.json.fetched === 56, JSON.stringify(r.json));
+      check('חלק ד: credited=5 unmatched=51', r.json.credited === 5 && r.json.unmatched === 51, JSON.stringify(r.json));
+      check('חלק ד: חתימת HMAC תקינה בכל הקריאות', signOkD);
+      check('חלק ד: לכל קריאת order.list יש status לא־ריק', calls.length >= 4 && calls.every(c => typeof c.status === 'string' && c.status.length > 0), JSON.stringify(calls));
+      const statusesSeen = Array.from(new Set(calls.map(c => c.status))).sort();
+      check('חלק ד: שלושת הסטטוסים נשאלו', JSON.stringify(statusesSeen) === JSON.stringify(['Buyer confirmed receipt', 'Completed settlement', 'Payment Completed']), statusesSeen.join(' / '));
+      check('חלק ד: הדפדוף עובד (עמוד 2 ל־Payment Completed)', calls.some(c => c.status === 'Payment Completed' && c.page_no === '2'), JSON.stringify(calls));
+
+      r = await get(base, '/cashback/me?code=' + code + '&token=' + token);
+      check('חלק ד: יתרות — ממתין 9 (P1+B1), זמין 19 (B2+C1+DUP1 פעם אחת)', r.json.balances.pending === 9 && r.json.balances.available === 19, JSON.stringify(r.json.balances));
+
+      r = await post(base, '/cashback/admin/ae-sync', {}, ADMIN);
+      check('חלק ד: סנכרון חוזר — DUP1 לא מזוכה שוב', r.json.credited === 0, JSON.stringify(r.json));
+      r = await get(base, '/cashback/me?code=' + code + '&token=' + token);
+      check('חלק ד: יתרות לא השתנו בסנכרון חוזר', r.json.balances.pending === 9 && r.json.balances.available === 19, JSON.stringify(r.json.balances));
+
+      const rawDir = path.join(dir, 'cashback', 'ae-raw');
+      const rawFiles = fs.existsSync(rawDir) ? fs.readdirSync(rawDir) : [];
+      check('חלק ד: JSON גולמי נשמר בקובץ נפרד לכל סטטוס',
+        rawFiles.some(f => f.startsWith('orders-payment-completed-')) &&
+        rawFiles.some(f => f.startsWith('orders-buyer-confirmed-receipt-')) &&
+        rawFiles.some(f => f.startsWith('orders-completed-settlement-')), rawFiles.join(','));
     } finally { await close(mod); }
   }
 

@@ -3195,20 +3195,52 @@ function aeExtractOrderArray(resp) {
   if (o && !Array.isArray(o)) o = o.order || o.orders || [];
   return Array.isArray(o) ? o : [];
 }
+// 1.9.6: ה־API של AliExpress מחייב פרמטר status בכל קריאת order.list
+// (בלעדיו חוזרת שגיאת MissingParameter, כפי שנראה בסנכרון החי הראשון).
+// שואלים בנפרד על כל אחד משלושת הסטטוסים, באותו חלון זמן ועם אותו
+// דפדוף, ממזגים ומסירים כפילויות לפי מזהה הזמנה לפני לוגיקת הזיכוי.
+const AE_ORDER_STATUSES = ['Payment Completed', 'Buyer confirmed receipt', 'Completed settlement'];
+function aeStatusSlug(s) { return String(s).toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, ''); }
 async function aeFetchOrders(daysBack) {
   const end = new Date();
   const start = new Date(Date.now() - daysBack * 24 * 3600 * 1000);
-  const all = [];
   const pageSize = 50;
-  for (let page = 1; page <= 20; page++) {
-    const resp = await aeCall('aliexpress.affiliate.order.list', {
-      start_time: aeFmtTime(start), end_time: aeFmtTime(end), page_no: page, page_size: pageSize
-    });
-    const orders = aeExtractOrderArray(resp);
-    for (const o of orders) all.push(o);
-    if (orders.length < pageSize) break;
+  const byId = new Map();
+  const stateRank = { invalid: 0, pending: 1, completed: 2 };
+  let noIdSeq = 0;
+  for (const status of AE_ORDER_STATUSES) {
+    const rawForStatus = [];
+    for (let page = 1; page <= 20; page++) {
+      const resp = await aeCall('aliexpress.affiliate.order.list', {
+        start_time: aeFmtTime(start), end_time: aeFmtTime(end), page_no: page, page_size: pageSize, status
+      });
+      const orders = aeExtractOrderArray(resp);
+      for (const o of orders) rawForStatus.push(o);
+      if (orders.length < pageSize) break;
+    }
+    // שמירת התשובה הגולמית של שאילתת הסטטוס הזו בנפרד (שם הקובץ כולל
+    // את הסטטוס) — לבדיקה ידנית של שמות השדות, כמו בשמירה שהיתה עד
+    // 1.9.5 על כל ההזמנות יחד.
+    try {
+      const dir = path.join(DATA_DIR, 'cashback', 'ae-raw');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'orders-' + aeStatusSlug(status) + '-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json'), JSON.stringify(rawForStatus, null, 1));
+    } catch (e) { /* דיבוג בלבד — לא מפיל סנכרון */ }
+    for (const o of rawForStatus) {
+      const id = String((o && (o.order_id || o.orderId || o.order_number || o.id)) || '');
+      const tagged = Object.assign({}, o, { __queryStatus: status });
+      const key = id || ('__noid_' + (++noIdSeq));
+      const existing = byId.get(key);
+      if (!existing) { byId.set(key, tagged); continue; }
+      // אותה הזמנה יכולה להופיע תחת יותר מסטטוס אחד — מעדיפים את העותק
+      // שמצבו מתקדם יותר (הושלמה > ממתינה > לא תקינה), כדי שהזיכוי ייווצר
+      // פעם אחת בלבד ובמצב הסופי הנכון.
+      const curState = aeOrderState(existing, existing.__queryStatus);
+      const newState = aeOrderState(tagged, status);
+      if (stateRank[newState] > stateRank[curState]) byId.set(key, tagged);
+    }
   }
-  return all;
+  return Array.from(byId.values());
 }
 function aeNum(v) {
   const n = parseFloat(String(v == null ? '' : v).replace(/[^0-9.\-]/g, ''));
@@ -3244,10 +3276,22 @@ function aeFindSubCode(order) {
   }
   return '';
 }
-function aeOrderState(order) {
+function aeOrderState(order, queryStatus) {
   const s = String((order && (order.order_status || order.status)) || '').toLowerCase();
-  if (/invalid|refund|cancel|fail|closed|void/.test(s)) return 'invalid';
-  if (/confirm|complet|finish|deliver|receipt|success/.test(s)) return 'completed';
+  if (s) {
+    // שדה הסטטוס של ההזמנה עצמה קודם — הלוגיקה הקיימת, עם חריג אחד
+    // (1.9.6): 'Payment Completed' הוא ממתין, לא זמין, אף שהמילה
+    // "completed" מופיעה בו (הביטוי הגנרי למטה היה תופס אותו בטעות).
+    if (/invalid|refund|cancel|fail|closed|void/.test(s)) return 'invalid';
+    if (s.trim() === 'payment completed') return 'pending';
+    if (/confirm|complet|finish|deliver|receipt|success/.test(s)) return 'completed';
+    return 'pending';
+  }
+  // אין שדה סטטוס בהזמנה — נופלים על סטטוס השאילתה שהביאה אותה (1.9.6):
+  // 'Completed settlement' = זמין; 'Payment Completed' ו־'Buyer confirmed
+  // receipt' = ממתין (אלא אם שדות ההזמנה עצמה אומרים שהושלמה — ואז יש
+  // שדה סטטוס והענף שלמעלה כבר טיפל בו).
+  if (String(queryStatus || '').toLowerCase() === 'completed settlement') return 'completed';
   return 'pending';
 }
 function aeParseOrder(o) {
@@ -3256,7 +3300,7 @@ function aeParseOrder(o) {
     paidAmount: aeNum(o.paid_amount != null ? o.paid_amount : (o.order_amount != null ? o.order_amount : o.total_amount)),
     commission: aeNum(o.paid_commission != null ? o.paid_commission : (o.commission != null ? o.commission : o.estimated_commission)),
     statusRaw: String(o.order_status || o.status || ''),
-    state: aeOrderState(o),
+    state: aeOrderState(o, o.__queryStatus),
     sub: aeRawSub(o)
   };
 }
@@ -3269,12 +3313,8 @@ async function aeSyncOrders() {
   try {
     const rawOrders = await aeFetchOrders(30);
     summary.fetched = rawOrders.length;
-    // שמירת התשובה הגולמית בתיקיית הנתונים — לבדיקה ידנית של שמות השדות.
-    try {
-      const dir = path.join(DATA_DIR, 'cashback', 'ae-raw');
-      fs.mkdirSync(dir, { recursive: true });
-      fs.writeFileSync(path.join(dir, 'orders-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json'), JSON.stringify(rawOrders, null, 1));
-    } catch (e) { /* דיבוג בלבד — לא מפיל סנכרון */ }
+    // ה־JSON הגולמי נשמר בתוך aeFetchOrders, קובץ נפרד לכל שאילתת
+    // סטטוס (orders-<status>-*.json בתיקיית cashback/ae-raw) — 1.9.6.
     const pct = cbSettings().cashbackPercent;
     const records = cbAeOrders();
     const unmatched = cbAeUnmatched();
@@ -4282,7 +4322,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.9.5',
+      version: '1.9.6',
       services: [
         { name: 'statusone', version: '1.8.0', basePath: '/' },
         { name: 'barber-queue', version: '1.0.0', basePath: '/api' },
