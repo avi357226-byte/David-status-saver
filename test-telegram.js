@@ -85,7 +85,7 @@ function orderListResponse(orders) {
     const base = await listen(mod);
     try {
       let r = await get(base, '/health');
-      check('health 1.9.6 + telegramBot not-configured', r.json.version === '1.9.6' && r.json.telegramBot === 'not-configured' && r.json.services.some(s => s.name === 'telegramBot'), JSON.stringify(r.json.version) + '/' + r.json.telegramBot);
+      check('health 1.9.8 + telegramBot not-configured', r.json.version === '1.9.8' && r.json.telegramBot === 'not-configured' && r.json.services.some(s => s.name === 'telegramBot'), JSON.stringify(r.json.version) + '/' + r.json.telegramBot);
       r = await get(base, '/cashback/telegram-status');
       check('telegram-status בלי קוד ניהול → 403', r.status === 403);
       r = await get(base, '/cashback/telegram-status?admin=test-admin');
@@ -257,6 +257,136 @@ function orderListResponse(orders) {
       const setWh = calls.filter(c => c.method === 'setWebhook');
       check('tg-webhook: setWebhook נקרא עם הכתובת הנכונה', whPage.status === 200 && setWh.length === 1 && setWh[0].payload.url === 'https://david-combined.onrender.com/telegram/webhook', JSON.stringify(calls));
     } finally { await close(mod); }
+  }
+
+  // ---------- חלק ה: מבצעים אוטומטיים מה־API לקבוצה (1.9.8) ----------
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-e-'));
+    const mod = freshServer(dir, { token: true, groupId: '-100222333', ownerId: '555', aeKeys: true });
+    const calls = [];
+    let tgError = null;
+    mod.__setTgTransport(async (method, payload) => {
+      if (tgError) throw tgError;
+      calls.push({ method, payload });
+      return { message_id: 42 };
+    });
+    // שעון מוזרק: 15.1.2026 10:00 UTC = 12:00 שעון ישראל — בתוך שעות הפעילות
+    let clockTs = Date.UTC(2026, 0, 15, 10, 0, 0);
+    mod.__setAutoDealNow(() => clockTs);
+    const queryCalls = [];
+    const PRODUCTS = [
+      { product_id: 100500111, product_title: 'אוזניות בלוטות אלחוטיות', product_detail_url: 'https://www.aliexpress.com/item/100500111.html', target_sale_price: '15.99', target_sale_price_currency: 'USD', lastest_volume: 5000 },
+      { product_id: 100500222, product_title: 'מטען מהיר USB-C 65W', product_detail_url: 'https://www.aliexpress.com/item/100500222.html', target_sale_price: '9.49', target_sale_price_currency: 'USD', lastest_volume: 3200 },
+      { product_id: 100500333, product_title: 'שעון חכם ספורט', product_detail_url: 'https://www.aliexpress.com/item/100500333.html', target_sale_price: '21.30', target_sale_price_currency: 'USD', lastest_volume: 2100 }
+    ];
+    mod.__setAeTransport(async (url, bodyStr) => {
+      const params = Object.fromEntries(new URLSearchParams(bodyStr));
+      if (params.method === 'aliexpress.affiliate.product.query') {
+        queryCalls.push(params);
+        return JSON.stringify({ aliexpress_affiliate_product_query_response: { resp_result: { resp_code: 200, resp_msg: 'success', result: { current_page_no: 1, current_record_count: PRODUCTS.length, total_record_count: PRODUCTS.length, products: { product: PRODUCTS } } } } });
+      }
+      if (params.method === 'aliexpress.affiliate.link.generate') {
+        const src = String(params.urls || '');
+        const id = (src.match(/(\d{6,})/) || [])[1] || 'x';
+        return JSON.stringify({ aliexpress_affiliate_link_generate_response: { resp_result: { resp_code: 200, result: { promotion_links: { promotion_link: [{ promotion_link: 'https://s.click.aliexpress.com/e/_deal' + id, source_value: src }] } } } } });
+      }
+      return orderListResponse([]);
+    });
+    const base = await listen(mod);
+    try {
+      // כרטיס בדף ההגדרות + מצב התחלתי
+      const page = await getText(base, '/cashback/setup');
+      check('חלק ה: דף setup מכיל כרטיס מבצעים אוטומטיים', page.text.includes('מבצעים אוטומטיים') && page.text.includes('/cashback/setup/autodeal-now') && page.text.includes('/cashback/setup/autodeal-toggle'));
+      check('חלק ה: סטטוס בכרטיס — פעיל, 0 מתוך 4', page.text.includes('הפרסום האוטומטי:') && page.text.includes('פורסמו היום: 0 מתוך 4'), page.text.slice(page.text.indexOf('מבצעים אוטומטיים'), page.text.indexOf('מבצעים אוטומטיים') + 600));
+      let r = await get(base, '/cashback/telegram-status?admin=test-admin');
+      check('חלק ה: telegram-status כולל autoDeals פעיל', !!r.json.autoDeals && r.json.autoDeals.enabled === true && r.json.autoDeals.dailyLimit === 4 && r.json.autoDeals.postedToday === 0 && r.json.autoDeals.groupKnown === true, JSON.stringify(r.json.autoDeals));
+
+      // מתזמן: התחלה מתזמנת טיק ראשון, עצירה מנקה
+      const stStart = mod.tgStartAutoDeals();
+      check('חלק ה: start מתזמן טיק ראשון', stStart.nextTickApprox > 0, JSON.stringify(stStart));
+      const stStop = mod.tgStopAutoDeals();
+      check('חלק ה: stop מנקה את התזמון', stStop.nextTickApprox === 0, JSON.stringify(stStop));
+
+      // פרסום ידני ראשון מהטופס — מוצר 1, בפורמט הידני, עם קישור מה־API
+      calls.length = 0;
+      const nowPage = await postForm(base, '/cashback/setup/autodeal-now', { adminCode: 'test-admin' });
+      const g1 = sendsTo(calls, '-100222333');
+      check('חלק ה: autodeal-now פורסם בקבוצה', nowPage.status === 200 && nowPage.text.includes('פורסם בקבוצה') && g1.length === 1, nowPage.text.slice(0, 200) + ' / ' + JSON.stringify(calls));
+      if (g1.length) {
+        const pl = g1[0].payload;
+        check('חלק ה: תוכן המבצע — כותרת ומחיר מהמוצר', pl.text.includes('אוזניות בלוטות אלחוטיות') && pl.text.includes('$15.99'), pl.text);
+        const btn = pl.reply_markup && pl.reply_markup.inline_keyboard && pl.reply_markup.inline_keyboard[0] && pl.reply_markup.inline_keyboard[0][0];
+        check('חלק ה: כפתור עם קישור שותפים מה־API', !!btn && btn.url === 'https://s.click.aliexpress.com/e/_deal100500111', JSON.stringify(pl.reply_markup));
+      }
+      check('חלק ה: product.query נקרא עם פרמטרי ברירת מחדל', queryCalls.length >= 1 && queryCalls[0].sort === 'LAST_VOLUME_DESC' && queryCalls[0].page_size === '20' && queryCalls[0].target_currency === 'USD' && queryCalls[0].target_language === 'EN', JSON.stringify(queryCalls[0]));
+      r = await get(base, '/cashback/telegram-status?admin=test-admin');
+      check('חלק ה: אחרי פרסום — postedToday=1, poolSize=3', r.json.autoDeals.postedToday === 1 && r.json.autoDeals.poolSize === 3, JSON.stringify(r.json.autoDeals));
+
+      // פרסום ידני שני — מוצר 2 (דה־דופ: לא שוב מוצר 1)
+      calls.length = 0;
+      await postForm(base, '/cashback/setup/autodeal-now', { adminCode: 'test-admin' });
+      const g2 = sendsTo(calls, '-100222333');
+      check('חלק ה: פרסום שני — מוצר אחר (דה־דופ)', g2.length === 1 && g2[0].payload.text.includes('מטען מהיר') && !g2[0].payload.text.includes('אוזניות'), JSON.stringify(calls));
+
+      // מכסה יומית: ממלאים את המונה ל־4 → טיק מדולג
+      mod.cashbackStore.data.autoDeals.dayCount = 4;
+      calls.length = 0;
+      const rLimit = await mod.tgAutoDealTick();
+      check('חלק ה: מכסה יומית נאכפת בטיק', !!rLimit && rLimit.skipped === 'daily_limit' && sendsTo(calls, '-100222333').length === 0, JSON.stringify(rLimit));
+
+      // שעות שקטות: 23:30 ו־07:00 שעון ישראל → טיק מדולג
+      mod.cashbackStore.data.autoDeals.dayCount = 0;
+      clockTs = Date.UTC(2026, 0, 15, 21, 30, 0); // 23:30 ישראל
+      const rQuiet1 = await mod.tgAutoDealTick();
+      check('חלק ה: שעה 23:30 — שעות שקטות', !!rQuiet1 && rQuiet1.skipped === 'quiet_hours', JSON.stringify(rQuiet1));
+      clockTs = Date.UTC(2026, 0, 15, 5, 0, 0); // 07:00 ישראל
+      const rQuiet2 = await mod.tgAutoDealTick();
+      check('חלק ה: שעה 07:00 — שעות שקטות', !!rQuiet2 && rQuiet2.skipped === 'quiet_hours', JSON.stringify(rQuiet2));
+
+      // יום חדש בצהריים: המונה מתאפס וטיק מפרסם את מוצר 3
+      clockTs = Date.UTC(2026, 0, 16, 10, 0, 0); // 16.1, 12:00 ישראל
+      calls.length = 0;
+      const rDay = await mod.tgAutoDealTick();
+      const g3 = sendsTo(calls, '-100222333');
+      check('חלק ה: יום חדש — טיק מפרסם את מוצר 3', !!rDay && rDay.posted === 1 && g3.length === 1 && g3[0].payload.text.includes('שעון חכם'), JSON.stringify(rDay) + ' / ' + JSON.stringify(calls));
+      r = await get(base, '/cashback/telegram-status?admin=test-admin');
+      check('חלק ה: מונה יומי התאפס ליום החדש (1)', r.json.autoDeals.postedToday === 1, JSON.stringify(r.json.autoDeals));
+
+      // כל המאגר פורסם ב־30 הימים האחרונים → אין מה לפרסם
+      const rNone = await mod.tgAutoDealTick();
+      check('חלק ה: כל המוצרים פורסמו לאחרונה — no_new_products', !!rNone && rNone.skipped === 'no_new_products', JSON.stringify(rNone));
+
+      // מוצר שפורסם לפני 31 יום — מותר שוב
+      const stA = mod.tgAutoDealState();
+      const old = stA.posted.find(x => String(x.id) === '100500111');
+      old.ts = clockTs - 31 * 24 * 3600 * 1000;
+      calls.length = 0;
+      const rOld = await mod.tgAutoDealTick();
+      const g4 = sendsTo(calls, '-100222333');
+      check('חלק ה: אחרי 31 יום אותו מוצר מתפרסם שוב', !!rOld && rOld.posted === 1 && rOld.productId === '100500111' && g4.length === 1, JSON.stringify(rOld));
+
+      // דגל כבוי: טיק מדולג, הדף מראה כבוי, והטופס מפעיל מחדש
+      mod.tgAutoDealSetEnabled(false);
+      const rOff = await mod.tgAutoDealTick();
+      check('חלק ה: כבוי — טיק מדולג (disabled)', !!rOff && rOff.skipped === 'disabled', JSON.stringify(rOff));
+      const pageOff = await getText(base, '/cashback/setup');
+      check('חלק ה: הדף מראה פרסום אוטומטי כבוי', pageOff.text.includes('הפרסום האוטומטי:') && pageOff.text.includes('כבוי'));
+      const togPage = await postForm(base, '/cashback/setup/autodeal-toggle', { adminCode: 'test-admin', enabled: '1' });
+      check('חלק ה: טופס ההפעלה מפעיל מחדש', togPage.status === 200 && togPage.text.includes('הופעל') && mod.tgAutoDealState().enabled === true, togPage.text.slice(0, 160));
+      const badTog = await postForm(base, '/cashback/setup/autodeal-toggle', { adminCode: 'wrong', enabled: '0' });
+      check('חלק ה: toggle עם קוד שגוי → 403 והמצב לא השתנה', badTog.status === 403 && mod.tgAutoDealState().enabled === true);
+
+      // 429 של טלגרם: לא מתפרסם, המוצר לא מסומן, אין קריסה
+      const stB = mod.tgAutoDealState();
+      stB.posted = []; stB.dayCount = 0;
+      tgError = Object.assign(new Error('tg_api_error: Too Many Requests: retry after 30'), { code: 'tg_api_error' });
+      const r429 = await mod.tgPostOneAutoDeal({ manual: true });
+      check('חלק ה: 429 — error=tg_rate_limited והמוצר לא סומן כפורסם', !!r429 && r429.error === 'tg_rate_limited' && mod.tgAutoDealState().posted.length === 0, JSON.stringify(r429));
+      tgError = null;
+      calls.length = 0;
+      const okPage = await postForm(base, '/cashback/setup/autodeal-now', { adminCode: 'test-admin' });
+      check('חלק ה: אחרי ה־429 הפרסום מתאושש', okPage.status === 200 && sendsTo(calls, '-100222333').length === 1 && mod.tgAutoDealState().posted.length === 1, okPage.text.slice(0, 160));
+    } finally { await close(mod); mod.__setAutoDealNow(null); }
   }
 
   console.log('\nתוצאה: ' + pass + ' עברו, ' + fail + ' נכשלו');

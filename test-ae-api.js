@@ -69,7 +69,7 @@ function orderListResponse(orders) {
     const base = await listen(mod);
     try {
       let r = await get(base, '/health');
-      check('health 1.9.6 + aeApiAgent not-configured', r.json.version === '1.9.6' && r.json.aeApiAgent === 'not-configured' && r.json.services.some(s => s.name === 'aeApiAgent'));
+      check('health 1.9.8 + aeApiAgent not-configured', r.json.version === '1.9.8' && r.json.aeApiAgent === 'not-configured' && r.json.services.some(s => s.name === 'aeApiAgent'));
       r = await get(base, '/cashback/api-status?admin=test-admin');
       check('api-status בלי מפתחות: configured=false', r.status === 200 && r.json.configured === false && r.json.error === 'not_configured' && r.json.ok === false, JSON.stringify(r.json));
       r = await get(base, '/cashback/api-status');
@@ -270,6 +270,105 @@ function orderListResponse(orders) {
         rawFiles.some(f => f.startsWith('orders-payment-completed-')) &&
         rawFiles.some(f => f.startsWith('orders-buyer-confirmed-receipt-')) &&
         rawFiles.some(f => f.startsWith('orders-completed-settlement-')), rawFiles.join(','));
+    } finally { await close(mod); }
+  }
+
+  // ---------- חלק ה: סנכרון אוטומטי על טיימר (1.9.7) ----------
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ae-test-e-'));
+    process.env.AE_SYNC_INTERVAL_HOURS = '6';
+    const mod = freshServer(dir, true);
+    const base = await listen(mod);
+    try {
+      let r = await post(base, '/cashback/register', { name: 'בודק', phone: '0501234567' });
+      check('חלק ה: נרשם CB-1001', r.json.user.code === 'CB-1001', JSON.stringify(r.json));
+
+      // לפני התחלה: אין ריצה קודמת ואין ריצה מתוזמנת
+      let st = mod.aeAutoSyncState();
+      check('חלק ה: מצב התחלתי — lastAutoRun=0, nextRunApprox=0', st.lastAutoRun === 0 && st.nextRunApprox === 0, JSON.stringify(st));
+
+      // התחלה: נרשם עם המרווח מה־env, ריצה ראשונה ~2 דקות מהעלייה
+      const t0 = Date.now();
+      st = mod.aeStartAutoSync();
+      const t1 = Date.now();
+      check('חלק ה: scheduler פעיל עם intervalHours=6', st.enabled === true && st.intervalHours === 6, JSON.stringify(st));
+      check('חלק ה: ריצה ראשונה מתוזמנת ~2 דקות מהעלייה',
+        st.nextRunApprox >= t0 + mod.AE_FIRST_SYNC_DELAY_MS - 1000 && st.nextRunApprox <= t1 + mod.AE_FIRST_SYNC_DELAY_MS + 1000,
+        'nextRunApprox=' + st.nextRunApprox);
+      const stAgain = mod.aeStartAutoSync();
+      check('חלק ה: start כפול לא מתזמן מחדש', stAgain.nextRunApprox === st.nextRunApprox, JSON.stringify(stAgain));
+
+      // api-status חושף את בלוק autoSync
+      r = await get(base, '/cashback/api-status?admin=test-admin');
+      check('חלק ה: api-status כולל autoSync תקין',
+        !!r.json.autoSync && r.json.autoSync.enabled === true && r.json.autoSync.intervalHours === 6 && r.json.autoSync.nextRunApprox === st.nextRunApprox,
+        JSON.stringify(r.json.autoSync));
+
+      // טיק "הגיע זמנו" מריץ סנכרון אמיתי אחד דרך אותו aeSyncOrders
+      let transportCalls = 0;
+      mod.__setAeTransport(async (url, bodyStr) => {
+        transportCalls++;
+        const params = Object.fromEntries(new URLSearchParams(bodyStr));
+        if (params.method === 'aliexpress.affiliate.order.list' && params.status === 'Payment Completed') {
+          return orderListResponse([{ order_id: 'AUTO1', order_amount: '20.00', paid_commission: 10, order_status: 'Payment Completed', sub_id: 'CB-1001' }]);
+        }
+        return orderListResponse([]);
+      });
+      const tickRes = await mod.aeAutoSyncTick();
+      check('חלק ה: טיק הריץ סנכרון וזיכה הזמנה אחת', !!tickRes && tickRes.error === null && tickRes.credited === 1 && transportCalls >= 3, JSON.stringify(tickRes) + ' calls=' + transportCalls);
+      st = mod.aeAutoSyncState();
+      check('חלק ה: lastAutoRun התעדכן והבא מתוזמן +6 שעות',
+        st.lastAutoRun > 0 && Math.abs((st.nextRunApprox - st.lastAutoRun) - 6 * 60 * 60 * 1000) < 10000,
+        JSON.stringify(st));
+
+      // שמירת חפיפה: סנכרון תקוע ב־transport חוסם כל ריצה נוספת
+      let releaseGate; const gate = new Promise(res => { releaseGate = res; });
+      let gateCalls = 0;
+      mod.__setAeTransport(async () => { gateCalls++; await gate; return orderListResponse([]); });
+      const p1 = mod.aeAutoSyncTick();
+      await new Promise(res => setImmediate(res));
+      await new Promise(res => setImmediate(res));
+      check('חלק ה: הסנכרון התקוע הגיע ל־transport פעם אחת', gateCalls === 1, 'gateCalls=' + gateCalls);
+      const r2 = await mod.aeAutoSyncTick();
+      check('חלק ה: טיק שני בזמן ריצה מדולג (already_running)', !!r2 && r2.skipped === 'already_running' && gateCalls === 1, JSON.stringify(r2) + ' gateCalls=' + gateCalls);
+      const rm = await mod.aeSyncOrders();
+      check('חלק ה: גם סנכרון ידני נחסם בזמן ריצה', !!rm && rm.error === 'already_running' && gateCalls === 1, JSON.stringify(rm) + ' gateCalls=' + gateCalls);
+      releaseGate();
+      const r1 = await p1;
+      check('חלק ה: הסנכרון התקוע הסתיים נקי אחרי השחרור', !!r1 && !r1.skipped && r1.error === null, JSON.stringify(r1));
+
+      // כיבוי דרך env: 0 / לא־מספרי = כבוי; ריק/חסר = ברירת מחדל 6
+      process.env.AE_SYNC_INTERVAL_HOURS = '0';
+      check('חלק ה: AE_SYNC_INTERVAL_HOURS=0 מכבה', mod.aeSyncIntervalHours() === 0 && mod.aeAutoSyncState().enabled === false);
+      const rOff = await mod.aeAutoSyncTick();
+      check('חלק ה: טיק כשהטיימר כבוי מדולג (disabled)', !!rOff && rOff.skipped === 'disabled', JSON.stringify(rOff));
+      process.env.AE_SYNC_INTERVAL_HOURS = 'abc';
+      check('חלק ה: ערך לא־מספרי מכבה', mod.aeSyncIntervalHours() === 0 && mod.aeAutoSyncState().enabled === false);
+      process.env.AE_SYNC_INTERVAL_HOURS = '3';
+      check('חלק ה: ערך 3 נקרא נכון', mod.aeSyncIntervalHours() === 3 && mod.aeAutoSyncState().enabled === true && mod.aeAutoSyncState().intervalHours === 3);
+      delete process.env.AE_SYNC_INTERVAL_HOURS;
+      check('חלק ה: בלי env — ברירת מחדל 6', mod.aeSyncIntervalHours() === 6);
+
+      mod.aeStopAutoSync();
+      st = mod.aeAutoSyncState();
+      check('חלק ה: stop מנקה את התזמון', st.nextRunApprox === 0, JSON.stringify(st));
+    } finally { await close(mod); delete process.env.AE_SYNC_INTERVAL_HOURS; }
+  }
+
+  // ---------- חלק ו: טיימר בלי מפתחות API — לא נרשם ולא רץ (1.9.7) ----------
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ae-test-f-'));
+    delete process.env.AE_SYNC_INTERVAL_HOURS;
+    const mod = freshServer(dir, false);
+    const base = await listen(mod);
+    try {
+      const st = mod.aeStartAutoSync();
+      check('חלק ו: בלי מפתחות — enabled=false ואין תזמון', st.enabled === false && st.nextRunApprox === 0 && st.intervalHours === 6, JSON.stringify(st));
+      const rTick = await mod.aeAutoSyncTick();
+      check('חלק ו: טיק בלי מפתחות מדולג (disabled)', !!rTick && rTick.skipped === 'disabled', JSON.stringify(rTick));
+      const r = await get(base, '/cashback/api-status?admin=test-admin');
+      check('חלק ו: api-status חושף autoSync כבוי', !!r.json.autoSync && r.json.autoSync.enabled === false && r.json.autoSync.lastAutoRun === 0, JSON.stringify(r.json.autoSync));
+      mod.aeStopAutoSync();
     } finally { await close(mod); }
   }
 

@@ -6,7 +6,8 @@
 // הגבאי תחת /gabai/* (סנכרון נתוני בית כנסת לאפליקציית "הגבאי"),
 // השומר תחת /guard/* (התראות חירום קהילתיות לאפליקציית "השומר"),
 // והקאשבק תחת /cashback/* (אפליקציית "קאשבק של דוד" — AliExpress בלבד בגרסה ראשונה),
-// ובוט טלגרם לקאשבק תחת /telegram/webhook (חדש ב־1.9.4) — בדיוק כמו בשרתים המקוריים, בלי לשנות את האפליקציות הקיימות.
+// ובוט טלגרם לקאשבק תחת /telegram/webhook (חדש ב־1.9.4; מבצעים אוטומטיים
+// מה־API לקבוצה — חדש ב־1.9.8) — בדיוק כמו בשרתים המקוריים, בלי לשנות את האפליקציות הקיימות.
 // אחסון נפרד לכל אפליקציה בתוך DATA_DIR: status/ (data.json + images + videos), barber/ (data.json), family/ (data.json), links/ (data.json), attendance/ (data.json), agent/ (data.json), shawarma/ (data.json), recipes/ (data.json — ספירת מכסת AI יומית בלבד), gabai/ (data.json), guard/ (data.json), cashback/ (data.json).
 'use strict';
 const http = require('http');
@@ -3395,6 +3396,66 @@ async function aeSyncOrders() {
     aeSyncRunning = false;
   }
 }
+
+// ---------- סנכרון אוטומטי של הזמנות AE על טיימר (חדש ב־1.9.7) ----------
+// כשה־API מוגדר, השרת מריץ את aeSyncOrders() בעצמו: ריצה ראשונה כ־2
+// דקות אחרי עליית השרת, ואחר כך כל AE_SYNC_INTERVAL_HOURS שעות (משתנה
+// סביבה; ברירת מחדל 6; 0 / שלילי / לא־מספרי = כבוי — הסנכרון הידני
+// ממשיך לעבוד). הטיימר קורא לאותה aeSyncOrders() בדיוק כמו הכפתור
+// הידני — כולל התראת הטלגרם לבעלים כשיש זיכויים חדשים (ההתראה חיה
+// בתוך aeSyncOrders, אז אין כפילות לוגיקה). שמירת החפיפה: דגל
+// aeSyncRunning של aeSyncOrders עצמו — טיק שמגיע בזמן סנכרון רץ
+// (ידני או אוטומטי) מדולג, אף פעם לא רצים שניים במקביל.
+// ⚠️ במסלול החינמי של Render השרת נרדם כשאין תנועה, והטיימר רץ רק
+// כשהשרת ער (כל ביקור מעיר אותו); במסלול בתשלום הוא רץ מסביב לשעון.
+const AE_FIRST_SYNC_DELAY_MS = 2 * 60 * 1000;
+const aeAutoSync = { started: false, timer: null, lastAutoRun: 0, nextRunAt: 0 };
+function aeSyncIntervalHours() {
+  const raw = process.env.AE_SYNC_INTERVAL_HOURS;
+  if (raw === undefined || String(raw).trim() === '') return 6;
+  const n = Number(raw);
+  if (!isFinite(n) || n <= 0) return 0;
+  return n;
+}
+function aeAutoSyncEnabled() { return aeSyncIntervalHours() > 0 && aeConfigured(); }
+function aeAutoSyncState() {
+  return {
+    enabled: aeAutoSyncEnabled(),
+    intervalHours: aeSyncIntervalHours(),
+    lastAutoRun: aeAutoSync.lastAutoRun || 0,
+    nextRunApprox: aeAutoSync.nextRunAt || 0
+  };
+}
+function aeScheduleNext(delayMs) {
+  if (aeAutoSync.timer) { clearTimeout(aeAutoSync.timer); aeAutoSync.timer = null; }
+  if (!aeAutoSync.started || !aeAutoSyncEnabled()) { aeAutoSync.nextRunAt = 0; return; }
+  aeAutoSync.nextRunAt = now() + delayMs;
+  aeAutoSync.timer = setTimeout(() => { aeAutoSync.timer = null; aeAutoSyncTick().catch(() => {}); }, delayMs);
+  if (aeAutoSync.timer.unref) aeAutoSync.timer.unref();
+}
+async function aeAutoSyncTick() {
+  if (!aeAutoSyncEnabled()) return { skipped: 'disabled' };
+  if (aeSyncRunning) return { skipped: 'already_running' };
+  aeAutoSync.lastAutoRun = now();
+  try {
+    return await aeSyncOrders();
+  } finally {
+    aeScheduleNext(aeSyncIntervalHours() * 60 * 60 * 1000);
+  }
+}
+function aeStartAutoSync() {
+  if (aeAutoSync.started) return aeAutoSyncState();
+  aeAutoSync.started = true;
+  aeScheduleNext(AE_FIRST_SYNC_DELAY_MS);
+  return aeAutoSyncState();
+}
+function aeStopAutoSync() {
+  aeAutoSync.started = false;
+  if (aeAutoSync.timer) { clearTimeout(aeAutoSync.timer); aeAutoSync.timer = null; }
+  aeAutoSync.nextRunAt = 0;
+  return aeAutoSyncState();
+}
+
 async function aeGenerateLink(url) {
   const resp = await aeCall('aliexpress.affiliate.link.generate', { app_signature: 'AvrahamCashback', urls: url });
   const found = [];
@@ -3415,7 +3476,8 @@ function cbAeStatusJson() {
     configured,
     error: configured ? (lastError || undefined) : 'not_configured',
     lastSync: st.lastSync || 0,
-    lastResult: st.lastResult || null
+    lastResult: st.lastResult || null,
+    autoSync: aeAutoSyncState()
   };
 }
 
@@ -3616,6 +3678,184 @@ async function handleTelegramWebhook(req, res) {
     }
   } catch (e) { /* גם גוף ענק — עונים 200 */ }
   return sendJson(res, 200, { ok: true });
+}
+
+// ---------- מבצעים אוטומטיים לקבוצת הטלגרם (חדש ב־1.9.8) ----------
+// עד 1.9.7 הבוט פרסם רק מבצעים שדוד שלח לו ידנית. דוד ביקש שהבוט ימשוך
+// בעצמו מוצרים חמים מ־AliExpress ויפרסם בקבוצה: המנוע שואל את
+// aliexpress.affiliate.product.query (מוצרים חמים, ממוינים לפי נפח
+// הזמנות יורד), ממיר את קישור המוצר דרך אותו נתיב של הפרסום הידני
+// (tgPostDeal ← tgTrackedDealLink ← aeGenerateLink) ומפרסם באותו פורמט
+// בדיוק (tgDealText + כפתור 🛒 לקנייה).
+// כללים: טיק מתזמן כל שעה כשהשרת רץ; בכל טיק מתפרסם מבצע אחד לכל היותר
+// (לכן אין "מנות" ואין צורך בהשהיות בין שליחות). פרסום רק אם: הדגל
+// פעיל, מזהה הקבוצה ידוע, שעון ישראל בין 09:00 ל־21:00, והמכסה היומית
+// (ברירת מחדל 4) לא נוצלה. אותו מוצר לא מתפרסם שוב תוך 30 יום. שגיאת
+// 429 של טלגרם עוצרת את הריצה — מנסים שוב בטיק הבא, בלי סערת ניסיונות.
+// המצב נשמר ב־cashbackStore.data.autoDeals (שורד הפעלה מחדש כמו שאר
+// נתוני ה־store). ברירת מחדל: פעיל מרגע שמזהה הקבוצה ידוע — כפי שדוד
+// ביקש במפורש. כפתור ידני בדף ההגדרות מפרסם מיד מבצע אחד, גם מחוץ
+// לשעות/מכסה וגם כשהאוטומטי כבוי (פעולת מנהל מפורשת, כמו Sync now).
+const TG_DEAL_TICK_MS = 60 * 60 * 1000;          // טיק כל שעה
+const TG_DEAL_FIRST_DELAY_MS = 3 * 60 * 1000;    // טיק ראשון ~3 דקות אחרי עליית השרת
+const TG_DEAL_REPOST_DAYS = 30;                  // אותו מוצר — לא שוב תוך 30 יום
+const TG_DEAL_DEFAULT_LIMIT = 4;                 // מכסה יומית ברירת מחדל
+const TG_DEAL_HOUR_START = 9;                    // שעות פעילות (ישראל): 09:00–21:00
+const TG_DEAL_HOUR_END = 21;
+let tgDealNowFn = () => Date.now();              // לבדיקות בלבד — שעון מוזרק
+function tgDealNow() { return tgDealNowFn(); }
+function tgAutoDealState() {
+  const d = cashbackStore.data;
+  if (!d.autoDeals || typeof d.autoDeals !== 'object') {
+    d.autoDeals = { enabled: true, dailyLimit: TG_DEAL_DEFAULT_LIMIT, posted: [], dayDate: '', dayCount: 0, poolSize: 0, lastTick: 0, lastPost: null };
+  }
+  const st = d.autoDeals;
+  if (typeof st.enabled !== 'boolean') st.enabled = true;
+  if (typeof st.dailyLimit !== 'number' || !(st.dailyLimit > 0)) st.dailyLimit = TG_DEAL_DEFAULT_LIMIT;
+  if (!Array.isArray(st.posted)) st.posted = [];
+  if (typeof st.dayDate !== 'string') st.dayDate = '';
+  if (typeof st.dayCount !== 'number') st.dayCount = 0;
+  if (typeof st.poolSize !== 'number') st.poolSize = 0;
+  return st;
+}
+function tgDealSyncDay(st) {
+  const today = israelParts(tgDealNow()).date;
+  if (st.dayDate !== today) { st.dayDate = today; st.dayCount = 0; }
+  return st.dayCount;
+}
+function aeExtractProductArray(resp) {
+  const top = resp && resp.aliexpress_affiliate_product_query_response;
+  const rr = top && top.resp_result;
+  const r = rr && rr.result;
+  if (!r) return [];
+  let p = r.products || r.product_list || r.product || [];
+  if (p && !Array.isArray(p)) p = p.product || p.products || [];
+  return Array.isArray(p) ? p : [];
+}
+function aeNormHotProduct(p) {
+  const price = String(p.target_sale_price != null ? p.target_sale_price : (p.sale_price != null ? p.sale_price : '')).trim();
+  const cur = String(p.target_sale_price_currency || p.sale_price_currency || 'USD').trim().toUpperCase();
+  return {
+    id: String(p.product_id != null ? p.product_id : ''),
+    title: String(p.product_title || '').trim(),
+    // מעדיפים את כתובת המוצר הרגילה כדי שנתיב ההמרה הרגיל (link.generate)
+    // יעבוד עליה; אם חסרה — נופלים לקישור הקידום שה־API כבר החזיר.
+    url: String(p.product_detail_url || p.promotion_link || '').trim(),
+    priceText: price ? (cur === 'USD' ? '$' + price : price + ' ' + cur) : ''
+  };
+}
+async function aeFetchHotProducts() {
+  const resp = await aeCall('aliexpress.affiliate.product.query', {
+    page_no: 1, page_size: 20, sort: 'LAST_VOLUME_DESC',
+    target_currency: 'USD', target_language: 'EN'
+  });
+  return aeExtractProductArray(resp).map(aeNormHotProduct).filter(p => p.id && p.url);
+}
+let tgDealRunning = false;
+async function tgPostOneAutoDeal(opts) {
+  const manual = !!(opts && opts.manual);
+  const st = tgAutoDealState();
+  tgDealSyncDay(st);
+  if (!manual && !st.enabled) return { posted: 0, skipped: 'disabled' };
+  if (!tgTokenSet()) return { posted: 0, skipped: 'tg_not_configured' };
+  if (!tgGroupId()) return { posted: 0, skipped: 'tg_no_group' };
+  if (!aeConfigured()) return { posted: 0, skipped: 'ae_not_configured' };
+  if (!manual) {
+    const hour = parseInt(israelParts(tgDealNow()).time.slice(0, 2), 10);
+    if (!(hour >= TG_DEAL_HOUR_START && hour < TG_DEAL_HOUR_END)) return { posted: 0, skipped: 'quiet_hours' };
+    if (st.dayCount >= st.dailyLimit) return { posted: 0, skipped: 'daily_limit' };
+  }
+  if (tgDealRunning) return { posted: 0, skipped: 'already_running' };
+  tgDealRunning = true;
+  try {
+    const products = await aeFetchHotProducts();
+    st.poolSize = products.length;
+    const cutoff = tgDealNow() - TG_DEAL_REPOST_DAYS * 24 * 3600 * 1000;
+    const recent = new Set(st.posted.filter(x => x && x.ts >= cutoff).map(x => String(x.id)));
+    const cand = products.find(p => !recent.has(p.id));
+    if (!cand) {
+      try { cashbackStore.save(); } catch (_) {}
+      return { posted: 0, skipped: 'no_new_products', poolSize: products.length };
+    }
+    let link;
+    try {
+      link = await tgPostDeal({ url: cand.url, title: cand.title, price: cand.priceText });
+    } catch (e) {
+      // 429 של טלגרם: עוצרים כאן. המוצר לא מסומן כפורסם, והטיק הבא ינסה שוב.
+      if (/429|too many requests/i.test(String((e && e.message) || ''))) return { posted: 0, error: 'tg_rate_limited', poolSize: products.length };
+      throw e;
+    }
+    st.posted.push({ id: cand.id, ts: tgDealNow() });
+    st.posted = st.posted.filter(x => x && x.ts >= cutoff); // ניקוי היסטוריה ישנה מ־30 יום
+    tgDealSyncDay(st);
+    st.dayCount += 1;
+    st.lastPost = { id: cand.id, ts: tgDealNow(), manual };
+    try { cashbackStore.save(); } catch (_) {}
+    return { posted: 1, productId: cand.id, link, poolSize: products.length };
+  } finally {
+    tgDealRunning = false;
+  }
+}
+const tgAutoDealSched = { started: false, timer: null, nextTickAt: 0 };
+function tgAutoDealStatusJson() {
+  const st = tgAutoDealState();
+  return {
+    enabled: st.enabled,
+    dailyLimit: st.dailyLimit,
+    postedToday: tgDealSyncDay(st),
+    poolSize: st.poolSize || 0,
+    postedTotal: st.posted.length,
+    groupKnown: !!tgGroupId(),
+    tokenSet: tgTokenSet(),
+    aeConfigured: aeConfigured(),
+    lastTick: st.lastTick || 0,
+    lastPost: st.lastPost || null,
+    nextTickApprox: tgAutoDealSched.nextTickAt || 0
+  };
+}
+function tgDealScheduleNext(delayMs) {
+  if (tgAutoDealSched.timer) { clearTimeout(tgAutoDealSched.timer); tgAutoDealSched.timer = null; }
+  if (!tgAutoDealSched.started) { tgAutoDealSched.nextTickAt = 0; return; }
+  tgAutoDealSched.nextTickAt = Date.now() + delayMs;
+  tgAutoDealSched.timer = setTimeout(() => { tgAutoDealSched.timer = null; tgAutoDealTick().catch(() => {}); }, delayMs);
+  if (tgAutoDealSched.timer.unref) tgAutoDealSched.timer.unref();
+}
+async function tgAutoDealTick() {
+  const st = tgAutoDealState();
+  st.lastTick = tgDealNow();
+  try {
+    return await tgPostOneAutoDeal({ manual: false });
+  } finally {
+    tgDealScheduleNext(TG_DEAL_TICK_MS);
+  }
+}
+function tgStartAutoDeals() {
+  if (tgAutoDealSched.started) return tgAutoDealStatusJson();
+  tgAutoDealSched.started = true;
+  tgDealScheduleNext(TG_DEAL_FIRST_DELAY_MS);
+  return tgAutoDealStatusJson();
+}
+function tgStopAutoDeals() {
+  tgAutoDealSched.started = false;
+  if (tgAutoDealSched.timer) { clearTimeout(tgAutoDealSched.timer); tgAutoDealSched.timer = null; }
+  tgAutoDealSched.nextTickAt = 0;
+  return tgAutoDealStatusJson();
+}
+function tgAutoDealSetEnabled(on) {
+  const st = tgAutoDealState();
+  st.enabled = !!on;
+  try { cashbackStore.save(); } catch (_) {}
+  return tgAutoDealStatusJson();
+}
+function tgAutoDealSkipHe(r) {
+  if (r && r.error === 'tg_rate_limited') return 'טלגרם הגביל זמנית את השליחה (429). לא פורסם כלום — נסה שוב מאוחר יותר.';
+  const s = r && r.skipped;
+  if (s === 'tg_not_configured') return 'הבוט לא מוגדר בשרת — חסר משתנה הסביבה TELEGRAM_BOT_TOKEN ב־Render.';
+  if (s === 'tg_no_group') return 'לא ידוע מזהה הקבוצה — הוסף את הבוט לקבוצה ושלח בה הודעה, או הגדר TELEGRAM_GROUP_ID ב־Render.';
+  if (s === 'ae_not_configured') return 'ה־API של AliExpress לא מוגדר בשרת (חסרים AE_APP_KEY / AE_APP_SECRET), ואין מאיפה למשוך מוצרים.';
+  if (s === 'no_new_products') return 'כל המוצרים החמים במאגר כבר פורסמו ב־30 הימים האחרונים. נסה שוב מאוחר יותר.';
+  if (s === 'already_running') return 'פרסום אחר רץ ממש עכשיו — נסה שוב בעוד רגע.';
+  return 'המבצע לא פורסם.';
 }
 
 const CB_ADMIN_HTML = `<!DOCTYPE html>
@@ -3873,6 +4113,38 @@ ${(() => {
 <p class="small">ה־webhook נדרש כדי שהבוט יקבל את ההודעות שאתה שולח לו.
 לוחצים עליו פעם אחת אחרי שמגדירים את הטוקן ב־Render.</p>
 </div>
+<div class="card">
+<h2 style="font-size:19px;margin-top:0">מבצעים אוטומטיים 🤖</h2>
+${(() => {
+  const a = tgAutoDealStatusJson();
+  const lines = [];
+  lines.push('<p>הפרסום האוטומטי: ' + (a.enabled ? '<b>פעיל</b> ✓' : '<b>כבוי</b> ✗') + '</p>');
+  lines.push('<p class="small">פורסמו היום: ' + cbEscapeHtml(a.postedToday) + ' מתוך ' + cbEscapeHtml(a.dailyLimit) + ' ביום</p>');
+  lines.push('<p class="small">גודל מאגר המוצרים החמים: ' + (a.poolSize ? cbEscapeHtml(a.poolSize) + ' מוצרים' : 'עדיין לא נמשך (יימשך בפרסום הראשון)') + '</p>');
+  if (a.lastPost) lines.push('<p class="small">פרסום אחרון: ' + cbEscapeHtml(new Date(a.lastPost.ts).toLocaleString('he-IL')) + (a.lastPost.manual ? ' (ידני)' : ' (אוטומטי)') + '</p>');
+  if (!a.tokenSet) lines.push('<p class="small">⚠️ הבוט לא מוגדר (חסר TELEGRAM_BOT_TOKEN) — הפרסום לא ירוץ.</p>');
+  else if (!a.groupKnown) lines.push('<p class="small">⚠️ מזהה הקבוצה עדיין לא ידוע — הפרסום יתחיל כשהקבוצה תהיה ידועה.</p>');
+  if (!a.aeConfigured) lines.push('<p class="small">⚠️ ה־API של AliExpress לא מוגדר — אין מאיפה למשוך מוצרים.</p>');
+  return lines.join('\n');
+})()}
+<form method="POST" action="/cashback/setup/autodeal-now">
+<label>קוד ניהול:
+<input type="password" name="adminCode" autocomplete="off">
+</label>
+<button type="submit">משוך ופרסם מבצע עכשיו</button>
+</form>
+<form method="POST" action="/cashback/setup/autodeal-toggle">
+<label>קוד ניהול:
+<input type="password" name="adminCode" autocomplete="off">
+</label>
+<input type="hidden" name="enabled" value="${tgAutoDealState().enabled ? '0' : '1'}">
+<button type="submit">${tgAutoDealState().enabled ? 'כבה פרסום אוטומטי' : 'הפעל פרסום אוטומטי'}</button>
+</form>
+<p class="small">איך זה עובד: הבוט מושך מוצרים חמים מ־AliExpress ומפרסם לבד
+בקבוצה, עד ${cbEscapeHtml(TG_DEAL_DEFAULT_LIMIT)} מבצעים ביום, רק בין 09:00 ל־21:00.
+אותו מוצר לא מתפרסם שוב תוך 30 יום. הכפתור הידני מפרסם מיד מבצע אחד —
+גם מחוץ לשעות וגם כשהפרסום האוטומטי כבוי.</p>
+</div>
 </body></html>`;
 }
 function cbTgResultHtml(ok, title, innerHtml) {
@@ -3990,7 +4262,7 @@ async function handleCashback(req, res, url) {
     // מצב בוט הטלגרם (1.9.4) — לניהול בלבד. לעולם לא כולל את הטוקן.
     if (req.method === 'GET' && p === '/cashback/telegram-status') {
       if (!cbAdminOk(req, null, url)) return sendJson(res, 403, { error: 'קוד ניהול שגוי' });
-      return sendJson(res, 200, tgStatusJson());
+      return sendJson(res, 200, Object.assign(tgStatusJson(), { autoDeals: tgAutoDealStatusJson() }));
     }
 
     if (req.method === 'GET' && p === '/cashback/admin') {
@@ -4162,6 +4434,40 @@ async function handleCashback(req, res, url) {
       }
     }
 
+    // מבצעים אוטומטיים: משיכה ופרסום ידני מיידי של מבצע חם (1.9.8)
+    if (req.method === 'POST' && p === '/cashback/setup/autodeal-now') {
+      const form = cbParseForm(await readRawBody(req, MAX_BODY_CASHBACK));
+      if (!cbAdminOk(req, { adminCode: form.adminCode }, url)) {
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbSetupErrorHtml('קוד ניהול שגוי', 'הקוד שהוקלד לא נכון, והמבצע לא פורסם.'));
+      }
+      try {
+        const r = await tgPostOneAutoDeal({ manual: true });
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        if (r.posted) {
+          return res.end(cbTgResultHtml(true, 'המבצע פורסם בקבוצה ✓', '<p>הקישור שפורסם:</p><p dir="ltr">' + cbEscapeHtml(r.link || '') + '</p>'));
+        }
+        return res.end(cbTgResultHtml(false, 'המבצע לא פורסם', '<p>' + cbEscapeHtml(tgAutoDealSkipHe(r)) + '</p>'));
+      } catch (e) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbTgResultHtml(false, 'הפרסום לא הצליח', '<p>' + cbEscapeHtml(tgErrorHe(e)) + '</p>'));
+      }
+    }
+
+    // מבצעים אוטומטיים: הפעלה/כיבוי של המנוע האוטומטי (1.9.8)
+    if (req.method === 'POST' && p === '/cashback/setup/autodeal-toggle') {
+      const form = cbParseForm(await readRawBody(req, MAX_BODY_CASHBACK));
+      if (!cbAdminOk(req, { adminCode: form.adminCode }, url)) {
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbSetupErrorHtml('קוד ניהול שגוי', 'הקוד שהוקלד לא נכון, וההגדרה לא השתנתה.'));
+      }
+      const on = String(form.enabled || '') === '1';
+      const a = tgAutoDealSetEnabled(on);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(cbTgResultHtml(true, on ? 'הפרסום האוטומטי הופעל ✓' : 'הפרסום האוטומטי כובה',
+        '<p>מעכשיו הבוט ' + (on ? 'יפרסם לבד מבצעים חמים בקבוצה, עד ' + cbEscapeHtml(a.dailyLimit) + ' ביום, בין 09:00 ל־21:00.' : 'לא יפרסם מבצעים לבד. כפתור הפרסום הידני עדיין עובד.') + '</p>'));
+    }
+
     if (req.method === 'POST' && p === '/cashback/register') {
       const body = await readBody(req, MAX_BODY_CASHBACK);
       const name = cleanText(body.name, 60);
@@ -4322,7 +4628,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.9.6',
+      version: '1.9.8',
       services: [
         { name: 'statusone', version: '1.8.0', basePath: '/' },
         { name: 'barber-queue', version: '1.0.0', basePath: '/api' },
@@ -4370,10 +4676,24 @@ const server = http.createServer(async (req, res) => {
 });
 
 if (require.main === module) {
-  server.listen(PORT, () => console.log('שרת משולב (StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress + שעון נוכחות + סוכן לקוחות + הזמנות שווארמה + מתכוני AI + הגבאי + השומר + קאשבק + בוט טלגרם) — מאזין על פורט ' + server.address().port + ' (SMS: ' + SMS_PROVIDER + ', RecipesAI: ' + (GEMINI_API_KEY ? 'ok' : 'not-configured') + ', Telegram: ' + (tgTokenSet() ? 'ok' : 'not-configured') + ')'));
+  server.listen(PORT, () => {
+    console.log('שרת משולב (StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress + שעון נוכחות + סוכן לקוחות + הזמנות שווארמה + מתכוני AI + הגבאי + השומר + קאשבק + בוט טלגרם) — מאזין על פורט ' + server.address().port + ' (SMS: ' + SMS_PROVIDER + ', RecipesAI: ' + (GEMINI_API_KEY ? 'ok' : 'not-configured') + ', Telegram: ' + (tgTokenSet() ? 'ok' : 'not-configured') + ')');
+    // סנכרון AE אוטומטי (1.9.7): ריצה ראשונה ~2 דקות אחרי העלייה, ואז
+    // כל AE_SYNC_INTERVAL_HOURS שעות — רק כשה־API מוגדר.
+    const auto = aeStartAutoSync();
+    console.log('סנכרון AE אוטומטי: ' + (auto.enabled ? ('פעיל, כל ' + auto.intervalHours + ' שעות') : 'כבוי (API לא מוגדר או AE_SYNC_INTERVAL_HOURS=0)'));
+    // מבצעים אוטומטיים לטלגרם (1.9.8): טיק ראשון ~3 דקות אחרי העלייה,
+    // ואז כל שעה — מפרסם רק אם הדגל פעיל, הקבוצה ידועה, בשעות 09:00–21:00
+    // והמכסה היומית לא נוצלה.
+    const deals = tgStartAutoDeals();
+    console.log('מבצעים אוטומטיים לטלגרם: ' + (deals.enabled ? ('פעילים, עד ' + deals.dailyLimit + ' ביום') : 'כבויים מההגדרות') + ' (קבוצה: ' + (deals.groupKnown ? 'ידועה' : 'עדיין לא ידועה') + ')');
+  });
 }
 module.exports = { server, cashbackStore, handleCashback, cbImportCsv, cbParseCsv, cbBalances, cbMapColumns, cbNormCode, aeCall, aeSign, aeSyncOrders, aeGenerateLink, aeFindSubCode, aeConfigured, cbAeStatusJson,
+  aeStartAutoSync, aeStopAutoSync, aeAutoSyncTick, aeAutoSyncState, aeSyncIntervalHours, AE_FIRST_SYNC_DELAY_MS,
   tgCall, tgSend, tgNotifyOwner, tgPostDeal, tgTrackedDealLink, tgStatusJson, tgState, tgGroupId, tgOwnerId, tgTokenSet, handleTelegramWebhook,
+  aeFetchHotProducts, aeExtractProductArray, tgAutoDealState, tgAutoDealStatusJson, tgPostOneAutoDeal, tgAutoDealTick, tgStartAutoDeals, tgStopAutoDeals, tgAutoDealSetEnabled, TG_DEAL_TICK_MS, TG_DEAL_FIRST_DELAY_MS,
+  __setAutoDealNow: (fn) => { tgDealNowFn = (typeof fn === 'function') ? fn : () => Date.now(); },
   __setTgTransport: (fn) => { tgTransport = fn; },
   __setAeTransport: (fn) => { aeTransport = fn; }, statusStore, barberStore, familyStore, linksStore, attendanceStore, agentStore, shawarmaStore, recipesStore, gabaiStore, guardStore, handleGuard, haversineKm, guardAlertActive, GUARD_ALERT_TTL_MS, GUARD_COOLDOWN_MS, handleGabai, gabaiLineKey, gabaiPublicData, gabaiPublicView, gabaiStripAliyahLine, gabaiCheckAdmin, normalizePhone, validPhone, feedFor, viewsFor, STATUS_TTL_MS, isOwnerPhone, isOwnerUser, isAdminBlocked,
   handleRecipesAi, recipesUsedToday, recipesPromptText, recipesGeminiBody, RECIPES_DAILY_LIMIT,
