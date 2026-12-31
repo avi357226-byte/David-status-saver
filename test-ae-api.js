@@ -69,7 +69,7 @@ function orderListResponse(orders) {
     const base = await listen(mod);
     try {
       let r = await get(base, '/health');
-      check('health 1.10.1 + aeApiAgent not-configured', r.json.version === '1.10.1' && r.json.aeApiAgent === 'not-configured' && r.json.services.some(s => s.name === 'aeApiAgent'));
+      check('health 1.10.2 + aeApiAgent not-configured', r.json.version === '1.10.2' && r.json.aeApiAgent === 'not-configured' && r.json.services.some(s => s.name === 'aeApiAgent'));
       r = await get(base, '/cashback/api-status?admin=test-admin');
       check('api-status בלי מפתחות: configured=false', r.status === 200 && r.json.configured === false && r.json.error === 'not_configured' && r.json.ok === false, JSON.stringify(r.json));
       r = await get(base, '/cashback/api-status');

@@ -88,7 +88,7 @@ function orderListResponse(orders) {
     const base = await listen(mod);
     try {
       let r = await get(base, '/health');
-      check('health 1.10.1 + telegramBot not-configured', r.json.version === '1.10.1' && r.json.telegramBot === 'not-configured' && r.json.services.some(s => s.name === 'telegramBot'), JSON.stringify(r.json.version) + '/' + r.json.telegramBot);
+      check('health 1.10.2 + telegramBot not-configured', r.json.version === '1.10.2' && r.json.telegramBot === 'not-configured' && r.json.services.some(s => s.name === 'telegramBot'), JSON.stringify(r.json.version) + '/' + r.json.telegramBot);
       r = await get(base, '/cashback/telegram-status');
       check('telegram-status בלי קוד ניהול → 403', r.status === 403);
       r = await get(base, '/cashback/telegram-status?admin=test-admin');
@@ -427,7 +427,7 @@ function orderListResponse(orders) {
     } finally { await close(mod); }
   }
 
-  // ---------- חלק ז: תמונת מוצר בפרסומי מבצעים (1.10.1) ----------
+  // ---------- חלק ז: תמונת מוצר בפרסומי מבצעים (1.10.2) ----------
   {
     // יחידה: חילוץ מזהה, נרמול תמונה, חיתוך כיתוב
     const dirU = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-g0-'));
@@ -566,6 +566,110 @@ function orderListResponse(orders) {
       check('חלק ז: העשרה קורסת — טקסט רגיל בלי תמונה', photosTo(calls, '-100222333').length === 0 && tx4.length === 1 && tx4[0].payload.text.includes('https://s.click.aliexpress.com/e/_deal100500666'), JSON.stringify(calls));
       check('חלק ז: aeFetchProductInfo מחזיר null בכשל', (await mod.aeFetchProductInfo('100500666')) === null);
       enrichMode = 'ok';
+    } finally { await close(mod); }
+  }
+
+  // ---------- חלק ח: ציד תמונה חסין (1.10.2) ----------
+  {
+    // יחידה: aeFindImageUrl / aeNormHotProduct מול שמות שדות לא צפויים
+    const dirU = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-h0-'));
+    const modU = freshServer(dirU, {});
+    const baseProd = { product_id: 1, product_title: 'x', product_detail_url: 'https://www.aliexpress.com/item/1.html' };
+    check('חלק ח: תמונה רק תחת item_img — נמצאה', modU.aeNormHotProduct(Object.assign({}, baseProd, { item_img: 'https://ae01.alicdn.com/item-img.jpg' })).image === 'https://ae01.alicdn.com/item-img.jpg');
+    check('חלק ח: תמונה מקוננת באובייקט פנימי — נמצאה', modU.aeNormHotProduct(Object.assign({}, baseProd, { media: { thumb: 'https://ae01.alicdn.com/nested.jpg' } })).image === 'https://ae01.alicdn.com/nested.jpg');
+    check('חלק ח: תמונה בתוך מערך — נמצאה (ודף HTML במערך לא נבחר)', modU.aeNormHotProduct(Object.assign({}, baseProd, { gallery: ['https://www.aliexpress.com/item/1.html', 'https://ae01.alicdn.com/in-array.png'] })).image === 'https://ae01.alicdn.com/in-array.png');
+    check('חלק ח: כמה מועמדים — שדה עם image בשם מנצח על מועמד מוקדם יותר', modU.aeNormHotProduct(Object.assign({}, baseProd, { zzz_file: 'https://cdn.example.com/first.jpg', small_image: 'https://ae01.alicdn.com/second.jpg' })).image === 'https://ae01.alicdn.com/second.jpg');
+    check('חלק ח: מארח aliexpress-media בלי סיומת — נמצא', modU.aeNormHotProduct(Object.assign({}, baseProd, { thumb_path: 'https://gdp.aliexpress-media.com/img/abc123' })).image === 'https://gdp.aliexpress-media.com/img/abc123');
+    check('חלק ח: סיומת תמונה עם query string — נמצאת', modU.aeNormHotProduct(Object.assign({}, baseProd, { photo_src: 'https://cdn.example.com/p.jpeg?x=1' })).image === 'https://cdn.example.com/p.jpeg?x=1');
+    check('חלק ח: אין שום ערך דמוי־תמונה — image ריק (קישורי מוצר/וידאו לא נתפסים)', modU.aeNormHotProduct(Object.assign({}, baseProd, { promotion_link: 'https://s.click.aliexpress.com/e/_abc', product_video_url: 'https://video.aliexpress-media.com/v.mp4' })).image === '');
+    check('חלק ח: שדה ידוע חדש ברשימה — pic_url', modU.aeNormHotProduct(Object.assign({}, baseProd, { pic_url: 'https://ae01.alicdn.com/pic.jpg' })).image === 'https://ae01.alicdn.com/pic.jpg');
+    check('חלק ח: שדה ידוע קלאסי עדיין קודם לסריקה', modU.aeNormHotProduct(Object.assign({}, baseProd, { product_main_image_url: 'https://ae01.alicdn.com/known.jpg', item_img: 'https://ae01.alicdn.com/other.jpg' })).image === 'https://ae01.alicdn.com/known.jpg');
+  }
+  {
+    // מבצעים אוטומטיים: תמונה תחת שם שדה לא צפוי → sendPhoto; אין תמונה בכלל → טקסט;
+    // ותשובת product.query הגולמית נשמרת ב־ae-raw.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-h1-'));
+    const mod = freshServer(dir, { token: true, groupId: '-100222333', ownerId: '555', aeKeys: true });
+    const calls = [];
+    mod.__setTgTransport(fakeTg(calls));
+    let hotProducts = [];
+    mod.__setAeTransport(async (url, bodyStr) => {
+      const params = Object.fromEntries(new URLSearchParams(bodyStr));
+      if (params.method === 'aliexpress.affiliate.product.query') {
+        return JSON.stringify({ aliexpress_affiliate_product_query_response: { resp_result: { resp_code: 200, resp_msg: 'success', result: { current_page_no: 1, current_record_count: hotProducts.length, total_record_count: hotProducts.length, products: { product: hotProducts } } } } });
+      }
+      if (params.method === 'aliexpress.affiliate.link.generate') {
+        const src = String(params.urls || '');
+        const id = (src.match(/(\d{6,})/) || [])[1] || 'x';
+        return JSON.stringify({ aliexpress_affiliate_link_generate_response: { resp_result: { resp_code: 200, result: { promotion_links: { promotion_link: [{ promotion_link: 'https://s.click.aliexpress.com/e/_deal' + id, source_value: src }] } } } } });
+      }
+      return orderListResponse([]);
+    });
+    const base = await listen(mod);
+    try {
+      // 1) התמונה רק תחת item_img → sendPhoto עם אותה כתובת
+      hotProducts = [
+        { product_id: 100500444, product_title: 'מקדחה עם תמונה חבויה', product_detail_url: 'https://www.aliexpress.com/item/100500444.html', item_img: 'https://ae01.alicdn.com/hidden-drill.jpg', target_sale_price: '33.10', target_sale_price_currency: 'USD' }
+      ];
+      calls.length = 0;
+      const r1 = await mod.tgPostOneAutoDeal({ manual: true });
+      const ph1 = photosTo(calls, '-100222333');
+      check('חלק ח: תמונה תחת item_img — sendPhoto לקבוצה', !!r1 && r1.posted === 1 && ph1.length === 1 && sendsTo(calls, '-100222333').length === 0, JSON.stringify(r1) + ' / ' + JSON.stringify(calls));
+      if (ph1.length) check('חלק ח: sendPhoto — כתובת התמונה מ־item_img', ph1[0].payload.photo === 'https://ae01.alicdn.com/hidden-drill.jpg', JSON.stringify(ph1[0].payload.photo));
+
+      // 2) התמונה מקוננת בתוך אובייקט פנימי של המוצר → sendPhoto
+      hotProducts = [
+        { product_id: 100500445, product_title: 'פנס עם תמונה מקוננת', product_detail_url: 'https://www.aliexpress.com/item/100500445.html', media_info: { main_pic: 'https://ae01.alicdn.com/nested-lantern.webp' }, target_sale_price: '12.00', target_sale_price_currency: 'USD' }
+      ];
+      calls.length = 0;
+      const r2 = await mod.tgPostOneAutoDeal({ manual: true });
+      const ph2 = photosTo(calls, '-100222333');
+      check('חלק ח: תמונה מקוננת — sendPhoto לקבוצה', !!r2 && r2.posted === 1 && ph2.length === 1 && ph2[0].payload.photo === 'https://ae01.alicdn.com/nested-lantern.webp', JSON.stringify(r2) + ' / ' + JSON.stringify(calls));
+
+      // 3) אין שום ערך דמוי־תמונה (רק קישורי מוצר וקידום) → הודעת טקסט רגילה
+      hotProducts = [
+        { product_id: 100500446, product_title: 'כבל בלי שום תמונה', product_detail_url: 'https://www.aliexpress.com/item/100500446.html', promotion_link: 'https://s.click.aliexpress.com/e/_promo446', target_sale_price: '4.20', target_sale_price_currency: 'USD' }
+      ];
+      calls.length = 0;
+      const r3 = await mod.tgPostOneAutoDeal({ manual: true });
+      const tx3 = sendsTo(calls, '-100222333');
+      check('חלק ח: אין תמונה בשום מקום — sendMessage רגיל', !!r3 && r3.posted === 1 && photosTo(calls, '-100222333').length === 0 && tx3.length === 1 && tx3[0].payload.text.includes('כבל בלי שום תמונה'), JSON.stringify(r3) + ' / ' + JSON.stringify(calls));
+
+      // 4) התשובה הגולמית של product.query נשמרה ב־cashback/ae-raw/products-raw-*.json
+      const rawDir = path.join(dir, 'cashback', 'ae-raw');
+      const rawFiles = fs.existsSync(rawDir) ? fs.readdirSync(rawDir).filter(f => f.startsWith('products-raw-') && f.endsWith('.json')) : [];
+      check('חלק ח: נשמר קובץ products-raw ב־ae-raw', rawFiles.length >= 1, JSON.stringify(rawFiles));
+      if (rawFiles.length) {
+        const saved = JSON.parse(fs.readFileSync(path.join(rawDir, rawFiles[rawFiles.length - 1]), 'utf8'));
+        check('חלק ח: הקובץ הגולמי מכיל את תשובת product.query', !!(saved.aliexpress_affiliate_product_query_response && saved.aliexpress_affiliate_product_query_response.resp_result));
+      }
+    } finally { await close(mod); }
+  }
+  {
+    // מבצע ידני: ההעשרה משתמשת באותו ציד חסין — תמונה תחת שם שדה לא צפוי עדיין נשלחת
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-h2-'));
+    const mod = freshServer(dir, { token: true, groupId: '-100222333', ownerId: '555', aeKeys: true });
+    const calls = [];
+    mod.__setTgTransport(fakeTg(calls));
+    mod.__setAeTransport(async (url, bodyStr) => {
+      const params = Object.fromEntries(new URLSearchParams(bodyStr));
+      if (params.method === 'aliexpress.affiliate.product.query' && params.product_ids) {
+        const products = [{ product_id: Number(params.product_ids), product_title: 'כותרת מועשרת', product_detail_url: 'https://www.aliexpress.com/item/' + params.product_ids + '.html', item_img: 'https://ae01.alicdn.com/enrich-hidden.jpg', target_sale_price: '8.88', target_sale_price_currency: 'USD' }];
+        return JSON.stringify({ aliexpress_affiliate_product_query_response: { resp_result: { resp_code: 200, resp_msg: 'success', result: { current_page_no: 1, current_record_count: 1, total_record_count: 1, products: { product: products } } } } });
+      }
+      if (params.method === 'aliexpress.affiliate.link.generate') {
+        const src = String(params.urls || '');
+        const id = (src.match(/(\d{6,})/) || [])[1] || 'x';
+        return JSON.stringify({ aliexpress_affiliate_link_generate_response: { resp_result: { resp_code: 200, result: { promotion_links: { promotion_link: [{ promotion_link: 'https://s.click.aliexpress.com/e/_deal' + id, source_value: src }] } } } } });
+      }
+      return orderListResponse([]);
+    });
+    const base = await listen(mod);
+    try {
+      calls.length = 0;
+      await webhook(base, { update_id: 1, message: { message_id: 1, date: 1, chat: { id: 555, type: 'private' }, from: { id: 555 }, text: 'https://www.aliexpress.com/item/100500555.html' } });
+      const ph = photosTo(calls, '-100222333');
+      check('חלק ח: ידני — העשרה עם תמונה תחת item_img פורסמה עם תמונה', ph.length === 1 && ph[0].payload.photo === 'https://ae01.alicdn.com/enrich-hidden.jpg', JSON.stringify(calls));
     } finally { await close(mod); }
   }
 

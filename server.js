@@ -3723,8 +3723,9 @@ function aeProductIdFromUrl(u) {
   return m ? m[1] : '';
 }
 // העשרת מבצע ידני (1.10.1): שואלים את ה־API על המוצר לפי המזהה ומחזירים
-// { title, priceText, image } מנורמל (אותו מנרמל של המוצרים החמים), או
-// null בכל כשל/חוסר — הקורא ממשיך בהתנהגות הרגילה בלי העשרה.
+// { title, priceText, image } מנורמל (אותו מנרמל של המוצרים החמים — כולל
+// ציד התמונה החסין של 1.10.2), או null בכל כשל/חוסר — הקורא ממשיך
+// בהתנהגות הרגילה בלי העשרה.
 async function aeFetchProductInfo(productId) {
   if (!aeConfigured() || !productId) return null;
   try {
@@ -3858,6 +3859,53 @@ function aeExtractProductArray(resp) {
   if (p && !Array.isArray(p)) p = p.product || p.products || [];
   return Array.isArray(p) ? p : [];
 }
+// ציד תמונה חסין (1.10.2): ב־1.10.1 הסתמכנו על product_main_image_url /
+// image_url — אבל בתשובה החיה של product.query התמונה לא הגיעה תחת אף אחד
+// מהשמות האלה (המבצעים פורסמו כטקסט בלבד, בלי תמונה). לכן: קודם בודקים
+// רשימת שמות שדות ידועים, ואם לא נמצא — סורקים את כל ערכי המחרוזת
+// באובייקט המוצר הגולמי, גם רמה אחת פנימה לתוך אובייקטים/מערכים מקוננים,
+// ולוקחים את הערך הראשון שנראה כמו כתובת תמונת מוצר של AliExpress:
+// כתובת http(s) שהמארח שלה מכיל 'alicdn' או 'aliexpress-media', או
+// שמסתיימת ב־.jpg/.jpeg/.png/.webp (מותר query string אחרי הסיומת).
+// אם יש כמה מועמדים — מעדיפים ערך משדה ששמו מכיל 'image' או 'pic'
+// (וגם 'img', כמו item_img).
+const AE_IMAGE_FIELDS = ['product_main_image_url', 'image_url', 'product_image', 'main_image_url', 'pic_url', 'image', 'product_main_image'];
+function aeLooksLikeImageUrl(v) {
+  if (typeof v !== 'string') return false;
+  const s = v.trim();
+  if (!/^https?:\/\/\S+$/i.test(s)) return false;
+  // סיומת וידאו מפורשת — לא תמונה, גם אם המארח הוא alicdn/aliexpress-media
+  if (/\.(?:mp4|mov|webm|m4v|avi)(?:\?\S*)?$/i.test(s)) return false;
+  let host = '';
+  try { host = new URL(s).hostname.toLowerCase(); } catch (e) { return false; }
+  if (host.includes('alicdn') || host.includes('aliexpress-media')) return true;
+  return /\.(?:jpe?g|png|webp)(?:\?\S*)?$/i.test(s);
+}
+function aeFindImageUrl(p) {
+  if (!p || typeof p !== 'object') return '';
+  for (const f of AE_IMAGE_FIELDS) {
+    const v = p[f];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+  }
+  const candidates = [];
+  const consider = (value, fieldName) => {
+    if (aeLooksLikeImageUrl(value)) candidates.push({ url: String(value).trim(), field: String(fieldName || '') });
+  };
+  for (const [key, v] of Object.entries(p)) {
+    if (typeof v === 'string') consider(v, key);
+    else if (Array.isArray(v)) {
+      for (const el of v) {
+        if (typeof el === 'string') consider(el, key);
+        else if (el && typeof el === 'object') for (const [k2, v2] of Object.entries(el)) consider(v2, k2);
+      }
+    } else if (v && typeof v === 'object') {
+      for (const [k2, v2] of Object.entries(v)) consider(v2, k2);
+    }
+  }
+  if (!candidates.length) return '';
+  const named = candidates.find(c => /image|pic|img/i.test(c.field));
+  return (named || candidates[0]).url;
+}
 function aeNormHotProduct(p) {
   const price = String(p.target_sale_price != null ? p.target_sale_price : (p.sale_price != null ? p.sale_price : '')).trim();
   const cur = String(p.target_sale_price_currency || p.sale_price_currency || 'USD').trim().toUpperCase();
@@ -3868,8 +3916,9 @@ function aeNormHotProduct(p) {
     // יעבוד עליה; אם חסרה — נופלים לקישור הקידום שה־API כבר החזיר.
     url: String(p.product_detail_url || p.promotion_link || '').trim(),
     priceText: price ? (cur === 'USD' ? '$' + price : price + ' ' + cur) : '',
-    // 1.10.1: תמונת המוצר הראשית — לפרסום עם תמונה בטלגרם (sendPhoto)
-    image: String(p.product_main_image_url || p.image_url || '').trim()
+    // תמונת המוצר — לפרסום עם תמונה בטלגרם (sendPhoto). 1.10.1 חיפש רק
+    // שני שמות שדות; 1.10.2: ציד חסין בכל האובייקט (aeFindImageUrl).
+    image: aeFindImageUrl(p)
   };
 }
 async function aeFetchHotProducts() {
@@ -3877,6 +3926,13 @@ async function aeFetchHotProducts() {
     page_no: 1, page_size: 20, sort: 'LAST_VOLUME_DESC',
     target_currency: 'USD', target_language: 'EN'
   });
+  // שמירת התשובה הגולמית (עמוד ראשון) לדיבוג שמות שדות עתידי — כמו
+  // שמירת ה־JSON של ההזמנות ב־aeFetchOrders (1.10.2).
+  try {
+    const dir = path.join(DATA_DIR, 'cashback', 'ae-raw');
+    fs.mkdirSync(dir, { recursive: true });
+    fs.writeFileSync(path.join(dir, 'products-raw-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json'), JSON.stringify(resp, null, 1));
+  } catch (e) { /* דיבוג בלבד — לא מפיל משיכת מוצרים */ }
   return aeExtractProductArray(resp).map(aeNormHotProduct).filter(p => p.id && p.url);
 }
 let tgDealRunning = false;
@@ -4818,7 +4874,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.10.1',
+      version: '1.10.2',
       services: [
         { name: 'statusone', version: '1.8.0', basePath: '/' },
         { name: 'barber-queue', version: '1.0.0', basePath: '/api' },
@@ -4882,7 +4938,7 @@ if (require.main === module) {
 module.exports = { server, cashbackStore, handleCashback, cbImportCsv, cbParseCsv, cbBalances, cbMapColumns, cbNormCode, cbBonuses, cbReferralInfo, cbResolveReferrer, cbAddCredit, aeCall, aeSign, aeSyncOrders, aeGenerateLink, aeFindSubCode, aeConfigured, cbAeStatusJson,
   aeStartAutoSync, aeStopAutoSync, aeAutoSyncTick, aeAutoSyncState, aeSyncIntervalHours, AE_FIRST_SYNC_DELAY_MS,
   tgCall, tgSend, tgSendPhoto, tgNotifyOwner, tgPostDeal, tgTrackedDealLink, tgDealText, tgDealCaption, tgStatusJson, tgState, tgGroupId, tgOwnerId, tgTokenSet, handleTelegramWebhook,
-  aeFetchHotProducts, aeExtractProductArray, aeNormHotProduct, aeProductIdFromUrl, aeFetchProductInfo, tgAutoDealState, tgAutoDealStatusJson, tgPostOneAutoDeal, tgAutoDealTick, tgStartAutoDeals, tgStopAutoDeals, tgAutoDealSetEnabled, tgAutoDealSetLimit, TG_DEAL_TICK_MS, TG_DEAL_FIRST_DELAY_MS,
+  aeFetchHotProducts, aeExtractProductArray, aeNormHotProduct, aeFindImageUrl, aeLooksLikeImageUrl, aeProductIdFromUrl, aeFetchProductInfo, tgAutoDealState, tgAutoDealStatusJson, tgPostOneAutoDeal, tgAutoDealTick, tgStartAutoDeals, tgStopAutoDeals, tgAutoDealSetEnabled, tgAutoDealSetLimit, TG_DEAL_TICK_MS, TG_DEAL_FIRST_DELAY_MS,
   __setAutoDealNow: (fn) => { tgDealNowFn = (typeof fn === 'function') ? fn : () => Date.now(); },
   __setTgTransport: (fn) => { tgTransport = fn; },
   __setAeTransport: (fn) => { aeTransport = fn; }, statusStore, barberStore, familyStore, linksStore, attendanceStore, agentStore, shawarmaStore, recipesStore, gabaiStore, guardStore, handleGuard, haversineKm, guardAlertActive, GUARD_ALERT_TTL_MS, GUARD_COOLDOWN_MS, handleGabai, gabaiLineKey, gabaiPublicData, gabaiPublicView, gabaiStripAliyahLine, gabaiCheckAdmin, normalizePhone, validPhone, feedFor, viewsFor, STATUS_TTL_MS, isOwnerPhone, isOwnerUser, isAdminBlocked,
