@@ -4,8 +4,9 @@
 // שעון נוכחות תחת /attendance/*, סוכן לקוחות תחת /agent/*, הזמנות שווארמה תחת /shawarma/*,
 // מתכוני AI של "מתכונים של דוד" תחת /recipes/* (מפתח Gemini של דוד במשתנה סביבה בלבד),
 // הגבאי תחת /gabai/* (סנכרון נתוני בית כנסת לאפליקציית "הגבאי"),
-// השומר תחת /guard/* (התראות חירום קהילתיות לאפליקציית "השומר") — בדיוק כמו בשרתים המקוריים, בלי לשנות את האפליקציות הקיימות.
-// אחסון נפרד לכל אפליקציה בתוך DATA_DIR: status/ (data.json + images + videos), barber/ (data.json), family/ (data.json), links/ (data.json), attendance/ (data.json), agent/ (data.json), shawarma/ (data.json), recipes/ (data.json — ספירת מכסת AI יומית בלבד), gabai/ (data.json), guard/ (data.json).
+// השומר תחת /guard/* (התראות חירום קהילתיות לאפליקציית "השומר"),
+// והקאשבק תחת /cashback/* (אפליקציית "קאשבק של דוד" — AliExpress בלבד בגרסה ראשונה) — בדיוק כמו בשרתים המקוריים, בלי לשנות את האפליקציות הקיימות.
+// אחסון נפרד לכל אפליקציה בתוך DATA_DIR: status/ (data.json + images + videos), barber/ (data.json), family/ (data.json), links/ (data.json), attendance/ (data.json), agent/ (data.json), shawarma/ (data.json), recipes/ (data.json — ספירת מכסת AI יומית בלבד), gabai/ (data.json), guard/ (data.json), cashback/ (data.json).
 'use strict';
 const http = require('http');
 const https = require('https');
@@ -32,6 +33,7 @@ const MAX_BODY_SHAWARMA = 64 * 1024;     // הזמנות שווארמה
 const MAX_BODY_RECIPES = 64 * 1024;      // מתכוני AI
 const MAX_BODY_GABAI = 4 * 1024 * 1024;  // הגבאי: סנכרון מלא של כל נתוני בית הכנסת
 const MAX_BODY_GUARD = 64 * 1024;        // השומר: הרשמה/מיקום/התראות
+const MAX_BODY_CASHBACK = 4 * 1024 * 1024; // קאשבק: כולל העלאת דוח עמלות CSV בדף הניהול
 // מפתח ה־Gemini של דוד למתכוני AI — רק ממשתנה סביבה בשרת. אף פעם לא בקוד ולא ב־git.
 const GEMINI_API_KEY = process.env.GEMINI_API_KEY || '';
 // ברירת מחדל Flash-Lite: במכסה החינמית (דצמבר 2026) מודלי Flash רגילים נותנים רק
@@ -95,6 +97,8 @@ const gabaiStore = new JsonStore(path.join(DATA_DIR, 'gabai'),
   { synagogues: [], data: {} }, []);
 const guardStore = new JsonStore(path.join(DATA_DIR, 'guard'),
   { users: [], alerts: [] }, []);
+const cashbackStore = new JsonStore(path.join(DATA_DIR, 'cashback'),
+  { users: [], credits: [], withdrawals: [], settings: { cashbackPercent: 50 }, nextCode: 1001 }, []);
 
 // ---------- עזרים משותפים ----------
 const now = () => Date.now();
@@ -2967,6 +2971,341 @@ async function handleGuard(req, res, url) {
   }
 }
 
+
+// ---------- קאשבק (/cashback) — אפליקציית "קאשבק של דוד", AliExpress בלבד בגרסה ראשונה ----------
+// מודל: משתמש נרשם ומקבל קוד אישי (CB-1001...). הקישור ל־AliExpress נבנה באפליקציה
+// מקישור השותפים של דוד + קוד המשתמש כפרמטר תת־מעקב (af — הפרמטר הרשמי של
+// AliExpress Portals שמופיע בדוח Live Order Tracking המיוצא). דוד מעלה את דוח
+// העמלות (CSV) בדף הניהול, המערכת מזכה כל משתמש באחוז מהעמלה (ברירת מחדל 50%)
+// כ"ממתין", ואחרי אישור של דוד הזיכוי הופך ל"זמין". משיכה: בקשה מהאפליקציה,
+// דוד משלם ידנית (Bit/העברה) ומסמן "שולם" בדף הניהול.
+// ⚠️ שיוך קנייה למשתמש תלוי בכך ש־AliExpress מכבדת את פרמטר af ומציגה אותו
+// בדוחות — מאומת רק בקניית בדיקה אמיתית. אין אימות SMS: מי שיודע קוד+טוקן
+// של אחר רואה את יתרותיו (אותה מגבלת מצב־בדיקה כמו שאר השירותים).
+const CASHBACK_ADMIN_CODE = process.env.CASHBACK_ADMIN_CODE || 'dev'; // ברירת מחדל dev כמו שאר השירותים — חובה להגדיר ב־Render!
+function cbUsers() { return cashbackStore.data.users; }
+function cbCredits() { return cashbackStore.data.credits; }
+function cbWithdrawals() { return cashbackStore.data.withdrawals; }
+function cbRound(n) { return Math.round((Number(n) || 0) * 100) / 100; }
+function cbUserByPhone(phone) { return cbUsers().find(u => u.phone === phone) || null; }
+function cbNormCode(code) {
+  let c = String(code || '').trim().toUpperCase();
+  if (/^\d+$/.test(c)) c = 'CB-' + c;
+  return c;
+}
+function cbUserByCode(code) { const c = cbNormCode(code); return cbUsers().find(u => u.code === c) || null; }
+function cbTokenHash(phone, token) {
+  return crypto.createHmac('sha256', EFFECTIVE_SECRET).update('cashback:' + phone + ':' + String(token || '')).digest('hex');
+}
+function cbAuth(code, token) {
+  const u = cbUserByCode(code);
+  if (!u || !token) return null;
+  const h = cbTokenHash(u.phone, token);
+  if (h.length !== u.tokenHash.length || !crypto.timingSafeEqual(Buffer.from(h), Buffer.from(u.tokenHash))) return null;
+  return u;
+}
+function cbAdminOk(req, body, url) {
+  const given = (req.headers['x-cashback-admin'] || (body && body.adminCode) || (url && url.searchParams.get('admin')) || '');
+  return String(given) === String(CASHBACK_ADMIN_CODE);
+}
+function cbBalances(code) {
+  let pending = 0, availCredits = 0;
+  for (const c of cbCredits()) {
+    if (c.userCode !== code) continue;
+    if (c.status === 'pending') pending += c.creditAmount;
+    else if (c.status === 'available') availCredits += c.creditAmount;
+  }
+  let reserved = 0, paid = 0;
+  for (const w of cbWithdrawals()) {
+    if (w.userCode !== code) continue;
+    if (w.status === 'pending') reserved += w.amount;
+    else if (w.status === 'paid') paid += w.amount;
+  }
+  return { pending: cbRound(pending), available: cbRound(availCredits - reserved - paid), paidTotal: cbRound(paid) };
+}
+function publicCbUser(u) { return { code: u.code, name: u.name, phone: u.phone, createdAt: u.createdAt }; }
+// מפרק CSV פשוט (תומך במירכאות ובפסיקים בתוך שדות)
+function cbParseCsv(text) {
+  const rows = [];
+  let row = [], field = '', inQ = false;
+  const s = String(text || '');
+  for (let i = 0; i < s.length; i++) {
+    const c = s[i];
+    if (inQ) {
+      if (c === '"') { if (s[i + 1] === '"') { field += '"'; i++; } else inQ = false; }
+      else field += c;
+    } else if (c === '"') inQ = true;
+    else if (c === ',') { row.push(field); field = ''; }
+    else if (c === '\n') { row.push(field); rows.push(row); row = []; field = ''; }
+    else if (c !== '\r') field += c;
+  }
+  if (field.length || row.length) { row.push(field); rows.push(row); }
+  return rows.filter(r => r.some(x => String(x).trim() !== ''));
+}
+function cbMoney(cell) {
+  const n = parseFloat(String(cell == null ? '' : cell).replace(/,/g, '').replace(/[^0-9.\-]/g, ''));
+  return isNaN(n) ? NaN : n;
+}
+// מיפוי עמודות גמיש לפי כותרות נפוצות; אם אין כותרות מזוהות — סדר קבוע: קוד, סכום קנייה, עמלה
+function cbMapColumns(header) {
+  const norm = header.map(h => String(h || '').toLowerCase().replace(/[\s_\-"']/g, ''));
+  const find = (preds) => { for (let i = 0; i < norm.length; i++) { if (preds.some(p => p(norm[i]))) return i; } return -1; };
+  const code = find([h => h === 'af', h => h.includes('affsub'), h => h.includes('subid'), h => h.includes('sub'), h => h.includes('custom'), h => h.includes('trackingstring'), h => h.includes('code'), h => h.includes('קוד')]);
+  const commission = find([h => h.includes('commission'), h => h.includes('payout'), h => h.includes('עמלה')]);
+  const amount = find([h => h.includes('orderamount'), h => h.includes('purchaseamount'), h => h.includes('amount'), h => h.includes('total'), h => h.includes('סכום')]);
+  return { code, amount, commission };
+}
+function cbImportCsv(text, percent) {
+  const rows = cbParseCsv(text);
+  const pct = Math.min(100, Math.max(0, Number(percent) || 0));
+  let map = { code: 0, amount: 1, commission: 2 }, start = 0;
+  if (rows.length) {
+    const m = cbMapColumns(rows[0]);
+    if (m.code >= 0 && m.commission >= 0) { map = m; start = 1; }
+  }
+  let credited = 0, skipped = 0, totalCommission = 0, totalCredit = 0;
+  const details = [];
+  for (let i = start; i < rows.length; i++) {
+    const r = rows[i];
+    const code = cbNormCode(r[map.code]);
+    const commission = cbMoney(r[map.commission]);
+    const amount = map.amount >= 0 ? cbMoney(r[map.amount]) : NaN;
+    const u = code ? cbUserByCode(code) : null;
+    if (!u || isNaN(commission) || commission <= 0) { skipped++; continue; }
+    const creditAmount = cbRound(commission * pct / 100);
+    cbCredits().push({ id: uid(), userCode: u.code, orderAmount: isNaN(amount) ? 0 : amount, commission, creditAmount, status: 'pending', source: 'csv', createdAt: now() });
+    credited++; totalCommission += commission; totalCredit += creditAmount;
+    details.push({ code: u.code, commission, creditAmount });
+  }
+  if (credited) cashbackStore.save();
+  return { credited, skipped, totalCommission: cbRound(totalCommission), totalCredit: cbRound(totalCredit), details };
+}
+const CB_ADMIN_HTML = `<!DOCTYPE html>
+<html lang="he" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ניהול קאשבק — דוד</title>
+<style>
+body{font-family:Arial,sans-serif;background:#121212;color:#F5F5F5;margin:16px;line-height:1.5}
+h1{font-size:22px} h2{font-size:18px;margin-top:28px;color:#FFD54F}
+input,textarea,button,select{font-size:16px;padding:8px;margin:4px 0;border-radius:8px;border:1px solid #444;background:#1E1E1E;color:#F5F5F5}
+button{background:#2E7D32;border:none;cursor:pointer;padding:10px 16px}
+button.gray{background:#37474F} button.gold{background:#8D6E00}
+table{border-collapse:collapse;width:100%;margin-top:8px}
+td,th{border:1px solid #444;padding:6px 8px;text-align:right}
+.msg{color:#A5D6A7;white-space:pre-wrap}
+.err{color:#EF9A9A}
+.card{background:#1A1A1A;border:1px solid #333;border-radius:10px;padding:12px;margin-top:12px}
+</style></head><body>
+<h1>ניהול קאשבק 💸</h1>
+<div class="card">
+<label>קוד ניהול: <input type="password" id="admin" size="24"></label>
+<button class="gray" onclick="saveAdmin()">שמור קוד</button>
+<button onclick="loadData()">טען נתונים</button>
+<div id="loginMsg" class="msg"></div>
+</div>
+<div class="card">
+<h2>הגדרות</h2>
+<label>אחוז החזר למשתמש מהעמלה: <input type="number" id="pct" min="0" max="100" step="1" size="5"> %</label>
+<button onclick="saveSettings()">שמור הגדרות</button>
+</div>
+<div class="card">
+<h2>העלאת דוח עמלות (CSV מ־AliExpress Portals)</h2>
+<p>עמודות צפויות: קוד משתמש (af), סכום קנייה, עמלה. שורות בלי קוד מוכר ידלגו.</p>
+<input type="file" id="csvFile" accept=".csv,text/csv"><br>
+<textarea id="csvText" rows="6" style="width:98%" placeholder="או הדבק כאן את תוכן ה־CSV"></textarea><br>
+<button class="gold" onclick="importCsv()">ייבא וזכה משתמשים</button>
+<div id="importMsg" class="msg"></div>
+</div>
+<div class="card">
+<h2>זיכויים ממתינים</h2>
+<div id="pendingCredits"></div>
+<button onclick="approveAll()">אשר את כל הממתינים ← זמין</button>
+<div id="approveMsg" class="msg"></div>
+</div>
+<div class="card">
+<h2>בקשות משיכה ממתינות לתשלום</h2>
+<div id="withdrawals"></div>
+</div>
+<div class="card">
+<h2>משתמשים ויתרות</h2>
+<div id="users"></div>
+</div>
+<script>
+function adminCode(){ return localStorage.getItem('cbAdmin') || document.getElementById('admin').value; }
+function saveAdmin(){ localStorage.setItem('cbAdmin', document.getElementById('admin').value); loadData(); }
+function headers(){ return { 'Content-Type': 'application/json', 'x-cashback-admin': adminCode() }; }
+async function api(method, path, body){
+  const res = await fetch(path, { method, headers: headers(), body: body ? JSON.stringify(body) : undefined });
+  const json = await res.json().catch(function(){ return {}; });
+  if (!res.ok) throw new Error(json.error || ('שגיאה ' + res.status));
+  return json;
+}
+function fmt(n){ return (Math.round(n * 100) / 100).toString(); }
+async function loadData(){
+  const msg = document.getElementById('loginMsg');
+  try {
+    const d = await api('GET', '/cashback/admin/data');
+    msg.textContent = 'מחובר ✓';
+    document.getElementById('pct').value = d.settings.cashbackPercent;
+    let h = '<table><tr><th>קוד</th><th>שם</th><th>טלפון</th><th>ממתין</th><th>זמין</th><th>שולם</th></tr>';
+    d.users.forEach(function(u){ h += '<tr><td>' + u.code + '</td><td>' + u.name + '</td><td>' + u.phone + '</td><td>' + fmt(u.balances.pending) + '</td><td>' + fmt(u.balances.available) + '</td><td>' + fmt(u.balances.paidTotal) + '</td></tr>'; });
+    document.getElementById('users').innerHTML = h + '</table>';
+    let pc = '<table><tr><th>קוד</th><th>שם</th><th>קנייה</th><th>עמלה</th><th>זיכוי</th></tr>';
+    d.pendingCredits.forEach(function(c){ pc += '<tr><td>' + c.userCode + '</td><td>' + (c.userName || '') + '</td><td>' + fmt(c.orderAmount) + '</td><td>' + fmt(c.commission) + '</td><td>' + fmt(c.creditAmount) + '</td></tr>'; });
+    document.getElementById('pendingCredits').innerHTML = d.pendingCredits.length ? pc + '</table>' : 'אין זיכויים ממתינים.';
+    let w = '<table><tr><th>קוד</th><th>שם</th><th>טלפון</th><th>סכום</th><th>אמצעי</th><th></th></tr>';
+    d.pendingWithdrawals.forEach(function(x){ w += '<tr><td>' + x.userCode + '</td><td>' + (x.userName || '') + '</td><td>' + (x.userPhone || '') + '</td><td>' + fmt(x.amount) + '</td><td>' + x.method + '</td><td><button onclick="pay(\'' + x.id + '\')">סמן שולם</button></td></tr>'; });
+    document.getElementById('withdrawals').innerHTML = d.pendingWithdrawals.length ? w + '</table>' : 'אין בקשות משיכה ממתינות.';
+  } catch (e) { msg.innerHTML = '<span class="err">' + e.message + '</span>'; }
+}
+async function saveSettings(){
+  try { await api('POST', '/cashback/admin/settings', { percent: Number(document.getElementById('pct').value) }); alert('נשמר'); }
+  catch (e) { alert(e.message); }
+}
+async function importCsv(){
+  const file = document.getElementById('csvFile').files[0];
+  let text = document.getElementById('csvText').value;
+  if (file) text = await file.text();
+  const out = document.getElementById('importMsg');
+  if (!text.trim()) { out.textContent = 'אין תוכן לייבוא'; return; }
+  try {
+    const r = await api('POST', '/cashback/admin/import', { csv: text });
+    out.textContent = 'זוכו ' + r.credited + ' זיכויים, דולגו ' + r.skipped + ' שורות. סך עמלות: ' + fmt(r.totalCommission) + ', סך זיכויים: ' + fmt(r.totalCredit);
+    loadData();
+  } catch (e) { out.innerHTML = '<span class="err">' + e.message + '</span>'; }
+}
+async function approveAll(){
+  try { const r = await api('POST', '/cashback/admin/approve', {}); document.getElementById('approveMsg').textContent = 'אושרו ' + r.count + ' זיכויים בסך ' + fmt(r.total); loadData(); }
+  catch (e) { alert(e.message); }
+}
+async function pay(id){
+  try { await api('POST', '/cashback/admin/pay', { withdrawalId: id }); loadData(); }
+  catch (e) { alert(e.message); }
+}
+document.getElementById('admin').value = localStorage.getItem('cbAdmin') || '';
+</script></body></html>`;
+
+async function handleCashback(req, res, url) {
+  const p = url.pathname;
+  try {
+    if (req.method === 'GET' && p === '/cashback/ping') {
+      return sendJson(res, 200, { ok: true, cashback: 'ok' });
+    }
+
+    if (req.method === 'GET' && p === '/cashback/admin') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(CB_ADMIN_HTML);
+    }
+
+    if (req.method === 'POST' && p === '/cashback/register') {
+      const body = await readBody(req, MAX_BODY_CASHBACK);
+      const name = cleanText(body.name, 60);
+      const phone = normalizePhone(body.phone);
+      if (!name) return sendJson(res, 400, { error: 'צריך שם' });
+      if (!validPhone(phone)) return sendJson(res, 400, { error: 'מספר טלפון לא תקין' });
+      if (rateLimited('cashback:register:' + phone, 30, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי בקשות, נסה שוב מאוחר יותר' });
+      const token = crypto.randomBytes(24).toString('hex');
+      let u = cbUserByPhone(phone);
+      if (!u) {
+        const code = 'CB-' + (cashbackStore.data.nextCode || 1001);
+        cashbackStore.data.nextCode = (cashbackStore.data.nextCode || 1001) + 1;
+        u = { id: uid(), code, name, phone, tokenHash: cbTokenHash(phone, token), createdAt: now() };
+        cbUsers().push(u);
+      } else {
+        u.name = name; // רישום חוזר מאותו טלפון: אותו קוד, טוקן חדש (מבטל את הישן)
+        u.tokenHash = cbTokenHash(phone, token);
+      }
+      cashbackStore.save();
+      return sendJson(res, 200, { ok: true, user: publicCbUser(u), token, balances: cbBalances(u.code) });
+    }
+
+    if (req.method === 'GET' && p === '/cashback/me') {
+      const u = cbAuth(url.searchParams.get('code'), url.searchParams.get('token'));
+      if (!u) return sendJson(res, 403, { error: 'התחברות לא תקינה — צריך להירשם מחדש' });
+      const credits = cbCredits().filter(c => c.userCode === u.code)
+        .map(c => ({ id: c.id, orderAmount: c.orderAmount, commission: c.commission, creditAmount: c.creditAmount, status: c.status, createdAt: c.createdAt }))
+        .sort((a, b) => b.createdAt - a.createdAt).slice(0, 100);
+      const withdrawals = cbWithdrawals().filter(w => w.userCode === u.code)
+        .map(w => ({ id: w.id, amount: w.amount, method: w.method, status: w.status, createdAt: w.createdAt, paidAt: w.paidAt || 0 }))
+        .sort((a, b) => b.createdAt - a.createdAt).slice(0, 100);
+      return sendJson(res, 200, { ok: true, user: publicCbUser(u), balances: cbBalances(u.code), credits, withdrawals });
+    }
+
+    if (req.method === 'POST' && p === '/cashback/withdraw') {
+      const body = await readBody(req, MAX_BODY_CASHBACK);
+      const u = cbAuth(body.code, body.token);
+      if (!u) return sendJson(res, 403, { error: 'התחברות לא תקינה — צריך להירשם מחדש' });
+      const amount = cbRound(body.amount);
+      if (!(amount > 0)) return sendJson(res, 400, { error: 'סכום לא תקין' });
+      const bal = cbBalances(u.code);
+      if (amount > bal.available) return sendJson(res, 400, { error: 'הסכום גבוה מהיתרה הזמינה', available: bal.available });
+      const w = { id: uid(), userCode: u.code, amount, method: cleanText(body.method, 20) || 'bit', status: 'pending', createdAt: now(), paidAt: 0 };
+      cbWithdrawals().push(w);
+      cashbackStore.save();
+      return sendJson(res, 200, { ok: true, withdrawal: { id: w.id, amount: w.amount, method: w.method, status: w.status, createdAt: w.createdAt }, balances: cbBalances(u.code) });
+    }
+
+    // ----- ניהול (קוד ניהול בכותרת x-cashback-admin או adminCode בגוף) -----
+    if (p === '/cashback/admin/data' && req.method === 'GET') {
+      if (!cbAdminOk(req, null, url)) return sendJson(res, 403, { error: 'קוד ניהול שגוי' });
+      const users = cbUsers().map(u => ({ code: u.code, name: u.name, phone: u.phone, createdAt: u.createdAt, balances: cbBalances(u.code) }));
+      const nameOf = (code) => { const u = cbUserByCode(code); return u ? u.name : ''; };
+      const phoneOf = (code) => { const u = cbUserByCode(code); return u ? u.phone : ''; };
+      const pendingCredits = cbCredits().filter(c => c.status === 'pending')
+        .map(c => ({ id: c.id, userCode: c.userCode, userName: nameOf(c.userCode), orderAmount: c.orderAmount, commission: c.commission, creditAmount: c.creditAmount, createdAt: c.createdAt }));
+      const pendingWithdrawals = cbWithdrawals().filter(w => w.status === 'pending')
+        .map(w => ({ id: w.id, userCode: w.userCode, userName: nameOf(w.userCode), userPhone: phoneOf(w.userCode), amount: w.amount, method: w.method, createdAt: w.createdAt }));
+      return sendJson(res, 200, { ok: true, settings: cashbackStore.data.settings, users, pendingCredits, pendingWithdrawals });
+    }
+
+    if (req.method === 'POST' && p === '/cashback/admin/settings') {
+      const body = await readBody(req, MAX_BODY_CASHBACK);
+      if (!cbAdminOk(req, body, url)) return sendJson(res, 403, { error: 'קוד ניהול שגוי' });
+      const pct = Number(body.percent);
+      if (isNaN(pct) || pct < 0 || pct > 100) return sendJson(res, 400, { error: 'אחוז לא תקין (0–100)' });
+      cashbackStore.data.settings.cashbackPercent = pct;
+      cashbackStore.save();
+      return sendJson(res, 200, { ok: true, settings: cashbackStore.data.settings });
+    }
+
+    if (req.method === 'POST' && p === '/cashback/admin/import') {
+      const body = await readBody(req, MAX_BODY_CASHBACK);
+      if (!cbAdminOk(req, body, url)) return sendJson(res, 403, { error: 'קוד ניהול שגוי' });
+      const csvText = typeof body.csv === 'string' ? body.csv : '';
+      if (!csvText.trim()) return sendJson(res, 400, { error: 'לא התקבל תוכן CSV' });
+      const result = cbImportCsv(csvText, cashbackStore.data.settings.cashbackPercent);
+      return sendJson(res, 200, Object.assign({ ok: true }, result));
+    }
+
+    if (req.method === 'POST' && p === '/cashback/admin/approve') {
+      const body = await readBody(req, MAX_BODY_CASHBACK);
+      if (!cbAdminOk(req, body, url)) return sendJson(res, 403, { error: 'קוד ניהול שגוי' });
+      let count = 0, total = 0;
+      for (const c of cbCredits()) {
+        if (c.status === 'pending') { c.status = 'available'; count++; total += c.creditAmount; }
+      }
+      if (count) cashbackStore.save();
+      return sendJson(res, 200, { ok: true, count, total: cbRound(total) });
+    }
+
+    if (req.method === 'POST' && p === '/cashback/admin/pay') {
+      const body = await readBody(req, MAX_BODY_CASHBACK);
+      if (!cbAdminOk(req, body, url)) return sendJson(res, 403, { error: 'קוד ניהול שגוי' });
+      const w = cbWithdrawals().find(x => x.id === String(body.withdrawalId || ''));
+      if (!w) return sendJson(res, 404, { error: 'בקשת המשיכה לא נמצאה' });
+      if (w.status !== 'paid') { w.status = 'paid'; w.paidAt = now(); cashbackStore.save(); }
+      return sendJson(res, 200, { ok: true, withdrawal: { id: w.id, userCode: w.userCode, amount: w.amount, status: w.status, paidAt: w.paidAt } });
+    }
+
+    return sendJson(res, 404, { error: 'לא נמצא' });
+  } catch (e) {
+    if (e.message === 'too_large') return sendJson(res, 413, { error: 'הבקשה גדולה מדי' });
+    if (e.message === 'bad_json') return sendJson(res, 400, { error: 'בקשה לא תקינה' });
+    console.error(e);
+    return sendJson(res, 500, { error: 'שגיאת שרת' });
+  }
+}
+
 // ---------- שרת אחד, ניתוב לפי נתיב ----------
 const server = http.createServer(async (req, res) => {
   const url = new URL(req.url, 'http://localhost');
@@ -2979,7 +3318,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.8.0',
+      version: '1.9.0',
       services: [
         { name: 'statusone', version: '1.8.0', basePath: '/' },
         { name: 'barber-queue', version: '1.0.0', basePath: '/api' },
@@ -2990,7 +3329,8 @@ const server = http.createServer(async (req, res) => {
         { name: 'shawarma', version: '1.0.0', basePath: '/shawarma' },
         { name: 'recipes-ai', version: '1.0.0', basePath: '/recipes' },
         { name: 'gabai', version: '1.0.0', basePath: '/gabai' },
-        { name: 'guard', version: '1.0.0', basePath: '/guard' }
+        { name: 'guard', version: '1.0.0', basePath: '/guard' },
+        { name: 'cashback', version: '1.0.0', basePath: '/cashback' }
       ],
       family: 'ok',
       links: 'ok',
@@ -2999,6 +3339,7 @@ const server = http.createServer(async (req, res) => {
       shawarma: 'ok',
       gabai: 'ok',
       guard: 'ok',
+      cashback: 'ok',
       recipesAi: GEMINI_API_KEY ? 'ok' : 'not-configured',
       smsProvider: SMS_PROVIDER,
       ownerConfigured: !!(OWNER_PHONE && validPhone(OWNER_PHONE)),
@@ -3015,13 +3356,14 @@ const server = http.createServer(async (req, res) => {
   if (p === '/recipes' || p.startsWith('/recipes/')) return handleRecipesAi(req, res, url);
   if (p === '/gabai' || p.startsWith('/gabai/')) return handleGabai(req, res, url);
   if (p === '/guard' || p.startsWith('/guard/')) return handleGuard(req, res, url);
+  if (p === '/cashback' || p.startsWith('/cashback/')) return handleCashback(req, res, url);
   return handleStatus(req, res, url);
 });
 
 if (require.main === module) {
-  server.listen(PORT, () => console.log('שרת משולב (StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress + שעון נוכחות + סוכן לקוחות + הזמנות שווארמה + מתכוני AI + הגבאי + השומר) — מאזין על פורט ' + server.address().port + ' (SMS: ' + SMS_PROVIDER + ', RecipesAI: ' + (GEMINI_API_KEY ? 'ok' : 'not-configured') + ')'));
+  server.listen(PORT, () => console.log('שרת משולב (StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress + שעון נוכחות + סוכן לקוחות + הזמנות שווארמה + מתכוני AI + הגבאי + השומר + קאשבק) — מאזין על פורט ' + server.address().port + ' (SMS: ' + SMS_PROVIDER + ', RecipesAI: ' + (GEMINI_API_KEY ? 'ok' : 'not-configured') + ')'));
 }
-module.exports = { server, statusStore, barberStore, familyStore, linksStore, attendanceStore, agentStore, shawarmaStore, recipesStore, gabaiStore, guardStore, handleGuard, haversineKm, guardAlertActive, GUARD_ALERT_TTL_MS, GUARD_COOLDOWN_MS, handleGabai, gabaiLineKey, gabaiPublicData, gabaiPublicView, gabaiStripAliyahLine, gabaiCheckAdmin, normalizePhone, validPhone, feedFor, viewsFor, STATUS_TTL_MS, isOwnerPhone, isOwnerUser, isAdminBlocked,
+module.exports = { server, cashbackStore, handleCashback, cbImportCsv, cbParseCsv, cbBalances, cbMapColumns, cbNormCode, statusStore, barberStore, familyStore, linksStore, attendanceStore, agentStore, shawarmaStore, recipesStore, gabaiStore, guardStore, handleGuard, haversineKm, guardAlertActive, GUARD_ALERT_TTL_MS, GUARD_COOLDOWN_MS, handleGabai, gabaiLineKey, gabaiPublicData, gabaiPublicView, gabaiStripAliyahLine, gabaiCheckAdmin, normalizePhone, validPhone, feedFor, viewsFor, STATUS_TTL_MS, isOwnerPhone, isOwnerUser, isAdminBlocked,
   handleRecipesAi, recipesUsedToday, recipesPromptText, recipesGeminiBody, RECIPES_DAILY_LIMIT,
   __setGeminiTransport: (fn) => { geminiTransport = fn; },
   normalizeFamilyCode, validFamilyCode, handleFamily, handleLinks, handleAttendance, handleAgent, handleShawarma, shPriceOrder, SHAWARMA_STATUSES, agentMatch, agentNorm, israelParts, attPair, attReport, validHttpUrl,
