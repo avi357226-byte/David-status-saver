@@ -15,6 +15,7 @@ function freshServer(dataDir) {
   for (const k of Object.keys(require.cache)) delete require.cache[k];
   process.env.DATA_DIR = dataDir;
   process.env.CASHBACK_ADMIN_CODE = 'test-admin';
+  delete process.env.INVITE_SECRET;
   delete process.env.NODE_ENV;
   delete process.env.GEMINI_API_KEY;
   return require('./server.js');
@@ -58,7 +59,7 @@ const BADADMIN = { 'x-cashback-admin': 'wrong' };
     let r = await get(base, '/cashback/ping');
     check('ping ok', r.status === 200 && r.json.ok === true && r.json.cashback === 'ok');
     r = await get(base, '/health');
-    check('health כולל cashback', r.json.cashback === 'ok' && r.json.version === '1.10.2' && r.json.services.some(s => s.name === 'cashback') && r.json.services.some(s => s.name === 'aeApiAgent'));
+    check('health כולל cashback', r.json.cashback === 'ok' && r.json.version === '1.10.4' && r.json.services.some(s => s.name === 'cashback') && r.json.services.some(s => s.name === 'aeApiAgent'));
 
     // הרשמה
     r = await post(base, '/cashback/register', { name: 'ישראל כהן', phone: '0501234567' });
@@ -294,6 +295,79 @@ const BADADMIN = { 'x-cashback-admin': 'wrong' };
     const wd = r.json.pendingWithdrawals.find(x => x.userCode === 'CB-1003');
     check('admin/data: ליד המשיכה מופיע בונוס ₪15', !!wd && wd.userBonusIls === 15 && wd.amount === refAvail, JSON.stringify(wd));
 
+    // ----- קישורי הזמנה אישיים חתומים (1.10.4) -----
+    // הסוד בבדיקות: INVITE_SECRET לא מוגדר → קוד הניהול 'test-admin'.
+    const cryptoT = require('crypto');
+    const invSig = (ref, exp) => cryptoT.createHmac('sha256', 'test-admin').update(ref + '.' + exp).digest('hex');
+    // config חושף את תוקף הקישור
+    r = await get(base, '/cashback/config');
+    check('config: inviteValidDays=3', r.json.inviteValidDays === 3, JSON.stringify(r.json));
+    // דף ההגדרות כולל את טופס הקישור הראשי ואת תנאי 3 הימים
+    pg = await getText(base, '/cashback/setup');
+    check('דף setup כולל טופס קישור הזמנה ראשי + תנאי 3 ימים', pg.text.includes('action="/cashback/setup/my-invite-link"') && pg.text.includes('קישור ההזמנה הראשי שלי') && pg.text.includes('3 ימים'));
+    // הזדהות כמו /me: בלי פרטים או עם טוקן שגוי → 401
+    r = await get(base, '/cashback/invite-link');
+    check('invite-link בלי הזדהות → 401', r.status === 401, 'status=' + r.status);
+    r = await get(base, '/cashback/invite-link?code=CB-1003&token=wrong');
+    check('invite-link טוקן שגוי → 401', r.status === 401);
+    // code+token תקינים → קישור חתום, exp = עכשיו + 3 ימים
+    r = await get(base, '/cashback/invite-link?code=CB-1003&token=' + refToken);
+    check('invite-link מחזיר קישור הצטרפות', r.status === 200 && typeof r.json.url === 'string' && r.json.url.includes('/cashback/join?ref=CB-1003'), JSON.stringify(r.json));
+    const invUrl = new URL(r.json.url);
+    const invExp = Number(invUrl.searchParams.get('exp'));
+    const invSigVal = invUrl.searchParams.get('sig');
+    check('invite-link: expiresAt = exp = עכשיו+3 ימים', r.json.expiresAt === invExp && Math.abs(invExp - (Math.floor(Date.now() / 1000) + 3 * 24 * 3600)) < 120, 'exp=' + invExp);
+    check('invite-link: החתימה מתאמתת (HMAC על ref.exp)', invSigVal === invSig('CB-1003', invExp) && invSigVal === mod.cbInviteSig('CB-1003', invExp));
+    // דף הצטרפות תקף: כותרת, קוד מזמין, שורת תוקף, טופס עם שדות נסתרים
+    let jp = await getText(base, invUrl.pathname + invUrl.search);
+    check('join תקף: כותרת הזמנה + קוד מזמין', jp.status === 200 && jp.text.includes('הוזמנת להצטרף') && jp.text.includes('CB-1003'), 'status=' + jp.status);
+    check('join תקף: שורת "תקף להצטרפות עם בונוס עד"', jp.text.includes('תקף להצטרפות עם בונוס עד'));
+    check('join תקף: טופס עם ref/exp/sig נסתרים', jp.text.includes('name="ref" value="CB-1003"') && jp.text.includes('name="exp"') && jp.text.includes('name="sig" value="' + invSigVal + '"'));
+    // הרשמה דרך טופס ההצטרפות התקף → דף הצלחה וה־referredBy נשמר
+    let jf = await postForm(base, '/cashback/register', { name: 'מצטרף מהקישור', phone: '0508888888', ref: 'CB-1003', exp: String(invExp), sig: invSigVal });
+    check('הרשמה מטופס join תקף → דף הצלחה עם הקוד', jf.status === 200 && jf.text.includes('נרשמת בהצלחה') && jf.text.includes('CB-1008'), 'status=' + jf.status);
+    r = await get(base, '/cashback/admin/data', ADMIN);
+    const uJoin = r.json.users.find(x => x.code === 'CB-1008');
+    check('join תקף: referredBy=CB-1003 נשמר', !!uJoin && uJoin.referredBy === 'CB-1003', JSON.stringify(uJoin));
+    // אותו אימות גם בנתיב ה־JSON של האפליקציה
+    r = await post(base, '/cashback/register', { name: 'מצטרף JSON', phone: '0508888889', ref: 'CB-1003', exp: invExp, sig: invSigVal });
+    check('register JSON עם חתימה תקפה → referredBy', r.status === 200 && r.json.user.referredBy === 'CB-1003', JSON.stringify(r.json.user));
+    // פג תוקף: exp בעבר עם חתימה נכונה לאותו exp → הודעה וטופס בלי ref
+    const pastExp = Math.floor(Date.now() / 1000) - 3600;
+    const pastSig = invSig('CB-1003', pastExp);
+    jp = await getText(base, '/cashback/join?ref=CB-1003&exp=' + pastExp + '&sig=' + pastSig);
+    check('join פג: הודעת "הקישור לבונוס פג תוקף"', jp.status === 200 && jp.text.includes('הקישור לבונוס פג תוקף'));
+    check('join פג: טופס בלי שדה ref', !jp.text.includes('name="ref"'));
+    jf = await postForm(base, '/cashback/register', { name: 'מצטרף פג', phone: '0508888890', ref: 'CB-1003', exp: String(pastExp), sig: pastSig });
+    check('הרשמה עם חתימה פגה → מצליחה כהרשמה רגילה', jf.status === 200 && jf.text.includes('נרשמת בהצלחה'));
+    r = await get(base, '/cashback/admin/data', ADMIN);
+    const uExp = r.json.users.find(x => x.phone === '+972508888890');
+    check('חתימה פגה: referredBy נופל ל־null', !!uExp && uExp.referredBy === null, JSON.stringify(uExp));
+    // חתימה מזויפת עם exp עתידי → כמו פג תוקף
+    const futExp = Math.floor(Date.now() / 1000) + 24 * 3600;
+    jp = await getText(base, '/cashback/join?ref=CB-1003&exp=' + futExp + '&sig=' + 'a'.repeat(64));
+    check('join מזויף: הודעת פג תוקף וטופס בלי ref', jp.status === 200 && jp.text.includes('הקישור לבונוס פג תוקף') && !jp.text.includes('name="ref"'));
+    // קוד מפנה לא קיים — גם עם חתימה מתמטית נכונה לאותו קוד
+    jp = await getText(base, '/cashback/join?ref=CB-9999&exp=' + futExp + '&sig=' + invSig('CB-9999', futExp));
+    check('join קוד לא קיים: כמו חתימה שגויה', jp.status === 200 && jp.text.includes('הקישור לבונוס פג תוקף') && !jp.text.includes('name="ref"'));
+    // קלט זבל — אף פעם לא 500
+    jp = await getText(base, '/cashback/join?ref=%&exp=abc&sig=');
+    check('join קלט זבל → 200 בלי קריסה', jp.status === 200 && jp.text.includes('הקישור לבונוס פג תוקף'));
+    // הקישור הראשי של הבעלים מדף ההגדרות: קוד שגוי → 403, נכון → קישור של CB-1001
+    let mi = await postForm(base, '/cashback/setup/my-invite-link', { adminCode: 'wrong' });
+    check('my-invite-link קוד ניהול שגוי → 403', mi.status === 403, 'status=' + mi.status);
+    mi = await postForm(base, '/cashback/setup/my-invite-link', { adminCode: 'test-admin' });
+    check('my-invite-link: קישור של CB-1001 + תוקף + תנאי 3 ימים', mi.status === 200 && mi.text.includes('/cashback/join?ref=CB-1001') && mi.text.includes('תקף להצטרפות עם בונוס עד') && mi.text.includes('3 ימים'), 'status=' + mi.status);
+    const mLink = mi.text.match(/\/cashback\/join\?ref=CB-1001&(?:amp;)?exp=\d+&(?:amp;)?sig=[0-9a-f]+/);
+    check('my-invite-link: הקישור נחלץ מדף התוצאה', !!mLink);
+    if (mLink) {
+      const ownerJoin = await getText(base, mLink[0].replace(/&amp;/g, '&'));
+      check('הקישור הראשי פותח דף הצטרפות תקף', ownerJoin.status === 200 && ownerJoin.text.includes('הוזמנת להצטרף') && ownerJoin.text.includes('name="ref" value="CB-1001"'));
+    }
+    // יחידה: אימות החתימה
+    check('cbInviteCheck: תקין/פג/מזויף', mod.cbInviteCheck('CB-1003', invExp, invSigVal) === true && mod.cbInviteCheck('CB-1003', pastExp, pastSig) === false && mod.cbInviteCheck('CB-1003', futExp, 'a'.repeat(64)) === false);
+    check('CB_INVITE_VALID_DAYS=3', mod.CB_INVITE_VALID_DAYS === 3);
+
     // יחידה: פותר קוד המפנה
     check('cbResolveReferrer: תקין', mod.cbResolveReferrer('CB-1003', { code: 'CB-2000', phone: '0509999999' }) === 'CB-1003');
     check('cbResolveReferrer: לא קיים / ריק', mod.cbResolveReferrer('CB-9999', { code: 'CB-2000', phone: '0509999999' }) === null && mod.cbResolveReferrer('', { code: 'CB-2000', phone: '0509999999' }) === null);
@@ -344,6 +418,24 @@ const BADADMIN = { 'x-cashback-admin': 'wrong' };
       delete process.env.AE_APP_KEY;
       delete process.env.AE_APP_SECRET;
       fs.rmSync(dir2, { recursive: true, force: true });
+    }
+  }
+
+  // ---------- קישור הזמנה בשרת ריק (1.10.4): אין משתמשים עדיין ----------
+  {
+    const dir3 = fs.mkdtempSync(path.join(os.tmpdir(), 'cb-test-inv-'));
+    const mod3 = freshServer(dir3);
+    const base3 = await listen(mod3);
+    try {
+      const mi = await postForm(base3, '/cashback/setup/my-invite-link', { adminCode: 'test-admin' });
+      check('my-invite-link בלי משתמשים → דף שגיאה "הירשם קודם"', mi.status === 400 && mi.text.includes('עדיין אין משתמשים'), 'status=' + mi.status);
+      const jp = await getText(base3, '/cashback/join?ref=CB-1001&exp=9999999999&sig=xyz');
+      check('join בשרת ריק → 200 עם הודעת פג תוקף', jp.status === 200 && jp.text.includes('הקישור לבונוס פג תוקף'));
+      let r = await get(base3, '/cashback/invite-link?code=CB-1001&token=x');
+      check('invite-link למשתמש לא קיים → 401', r.status === 401);
+    } finally {
+      await close(mod3);
+      fs.rmSync(dir3, { recursive: true, force: true });
     }
   }
 

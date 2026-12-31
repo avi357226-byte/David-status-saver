@@ -3004,6 +3004,16 @@ async function handleGuard(req, res, url) {
 // ניתן לשינוי מדף ההגדרות; 0 = התוכנית כבויה). הבונוס נרשם בפנקס נפרד
 // (bonuses, מטבע ILS) וזמין מיד; נשמר על המופנה ששולם
 // (referralBonusPaidFor) כדי שלא ישולם פעמיים.
+// חדש ב־1.10.4: קישורי הזמנה אישיים חתומים — כל משתמש מקבל קישור
+// (GET /cashback/invite-link, עם הזדהות) לדף הצטרפות ציבורי
+// (GET /cashback/join). הקישור חתום ב־HMAC-SHA256 על "<ref>.<exp>"
+// (מפתח: INVITE_SECRET אם הוגדר, אחרת קוד הניהול) ותקף ל־3 ימים בלבד:
+// הרשמה דרכו בתוך 3 ימים שומרת את המפנה (והבונוס ישולם בקנייה
+// הראשונה, כרגיל); אחרי 3 ימים או עם חתימה שגויה — ההרשמה רגילה,
+// בלי מפנה ובלי בונוס, עם הודעה ברורה בדף. תנאי 3 הימים כתוב בדף
+// ההצטרפות, בדף ההגדרות ובדף תוצאת הקישור. נתיב הקוד הרגיל
+// (הרשמה עם ref בלי קישור) לא השתנה. הקישור הראשי של דוד נוצר
+// מדף ההגדרות (POST /cashback/setup/my-invite-link, המשתמש הראשון).
 // חדש ב־1.9.1: קישור השותפים של דוד + שם פרמטר המעקב נשמרים בהגדרות השרת
 // (דוד מגדיר אותם בדף הניהול), והאפליקציות מושכות אותם מ־GET /cashback/config —
 // כך כל משתמש מקבל את הקישור, לא רק המכשיר שבו דוד הדביק אותו מקומית.
@@ -3021,12 +3031,58 @@ function cbSettings() {
   if (typeof s.referralBonusIls !== 'number' || isNaN(s.referralBonusIls)) s.referralBonusIls = 5;
   return s;
 }
+// ---------- קישורי הזמנה אישיים חתומים (חדש ב־1.10.4) ----------
+// כל משתמש מקבל קישור אישי לשיתוף: {BASE}/cashback/join?ref=<קוד>&exp=<שניות>&sig=<חתימה>.
+// החתימה היא HMAC-SHA256 של "<ref>.<exp>" במפתח INVITE_SECRET (אם הוגדר
+// במשתני הסביבה) ואחרת קוד הניהול של הקאשבק — הסוד אף פעם לא יוצא בתשובה.
+// הקישור תקף ל־CB_INVITE_VALID_DAYS ימים בלבד: הרשמה בתוך החלון שומרת
+// את המפנה; אחריו (או עם חתימה/קוד שגויים) ההרשמה רגילה בלי בונוס.
+const CB_INVITE_VALID_DAYS = 3;
+function cbInviteSecret() { return String(process.env.INVITE_SECRET || CASHBACK_ADMIN_CODE); }
+function cbInviteSig(ref, exp) {
+  return crypto.createHmac('sha256', cbInviteSecret()).update(cbNormCode(ref) + '.' + String(exp)).digest('hex');
+}
+// כתובת הבסיס הציבורית של השרת: ממשתנה הסביבה של Render אם קיים,
+// אחרת מכותרות הבקשה (הפרוקסי של Render מעביר x-forwarded-*).
+function cbBaseUrl(req) {
+  const env = String(process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
+  if (env) return env;
+  const proto = String((req.headers && req.headers['x-forwarded-proto']) || 'http').split(',')[0].trim() || 'http';
+  const host = String((req.headers && (req.headers['x-forwarded-host'] || req.headers.host)) || 'localhost').split(',')[0].trim() || 'localhost';
+  return proto + '://' + host;
+}
+// בונה קישור הזמנה טרי למשתמש: { url, expiresAt } — expiresAt בשניות Unix.
+function cbMakeInviteLink(req, userCode) {
+  const code = cbNormCode(userCode);
+  const exp = Math.floor(Date.now() / 1000) + CB_INVITE_VALID_DAYS * 24 * 3600;
+  const sig = cbInviteSig(code, exp);
+  const url = cbBaseUrl(req) + '/cashback/join?ref=' + encodeURIComponent(code) + '&exp=' + exp + '&sig=' + sig;
+  return { url, expiresAt: exp };
+}
+// אימות קישור הזמנה: הקוד חייב להיות של משתמש קיים, החתימה חייבת
+// להתאים, והתוקף לא עבר. כל קלט פגום מחזיר false — אף פעם לא זורק.
+function cbInviteCheck(ref, exp, sig) {
+  try {
+    const code = cbNormCode(ref);
+    if (!code || !cbUserByCode(code)) return false;
+    const e = Number(exp);
+    if (!Number.isFinite(e) || e <= Math.floor(Date.now() / 1000)) return false;
+    const expected = cbInviteSig(code, e);
+    const given = String(sig || '');
+    if (given.length !== expected.length) return false;
+    return crypto.timingSafeEqual(Buffer.from(given), Buffer.from(expected));
+  } catch (err) { return false; }
+}
+function cbInviteExpiryHe(exp) {
+  return new Date(Number(exp) * 1000).toLocaleString('he-IL', { timeZone: 'Asia/Jerusalem' });
+}
 // מה שהאפליקציה רשאית לראות: קישור השותפים (או null אם דוד עוד לא הגדיר) + שם הפרמטר
-// + בונוס "חבר מביא חבר" בשקלים והאם התוכנית פעילה (1.10.0).
+// + בונוס "חבר מביא חבר" בשקלים והאם התוכנית פעילה (1.10.0)
+// + תוקף קישור הזמנה בימים (1.10.4).
 function cbPublicConfig() {
   const s = cbSettings();
   const link = String(s.affiliateLink || '').trim();
-  return { affiliateLink: link ? link : null, trackingParam: s.trackingParam, referralBonusIls: s.referralBonusIls, referralEnabled: s.referralBonusIls > 0 };
+  return { affiliateLink: link ? link : null, trackingParam: s.trackingParam, referralBonusIls: s.referralBonusIls, referralEnabled: s.referralBonusIls > 0, inviteValidDays: CB_INVITE_VALID_DAYS };
 }
 function cbRound(n) { return Math.round((Number(n) || 0) * 100) / 100; }
 function cbUserByPhone(phone) { return cbUsers().find(u => u.phone === phone) || null; }
@@ -3618,6 +3674,102 @@ function tgSend(chatId, text, extra) {
 function tgSendPhoto(chatId, photo, caption, extra) {
   return tgCall('sendPhoto', Object.assign({ chat_id: chatId, photo, caption, parse_mode: 'HTML' }, extra || {}));
 }
+// ---------- שליחת תמונה כהעלאת קובץ + אבחון פרסום (חדש ב־1.10.3) ----------
+// גם אחרי ציד השדות החסין של 1.10.2 המבצעים החיים המשיכו להתפרסם בלי
+// תמונה. שתי אפשרויות נשארו: (א) למוצר באמת אין כתובת תמונה בתשובה,
+// או (ב) יש כתובת — אבל השליחה לפי כתובת (sendPhoto עם URL) נכשלת
+// בשקט, כי ה־CDN של AliExpress מסרב למוֹשֵך של טלגרם. לכן: אם שליחה
+// לפי כתובת נכשלת — מורידים את התמונה בעצמנו (עם User-Agent של דפדפן)
+// ומעלים אותה כקובץ ב־multipart. ובמקביל שומרים אבחון של הניסיון
+// האחרון (cashbackStore.data.lastDealDiag) שמוצג ב־/cashback/telegram-status,
+// כדי לראות בדיוק מה קרה — בלי לחשוף אף פעם את כתובת התמונה המלאה
+// (רק שם המארח).
+let imgTransport = null; // לבדיקות בלבד: (url) => Promise<{ contentType, body }>
+const TG_IMG_MAX_BYTES = 10 * 1024 * 1024; // תקרת הורדה — תמונות מוצר קטנות בהרבה
+const TG_IMG_BROWSER_UA = 'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36';
+function tgIsImageBytes(buf, contentType) {
+  const ct = String(contentType || '').toLowerCase();
+  if (ct.startsWith('image/')) return true;
+  if (!buf || buf.length < 4) return false;
+  if (buf[0] === 0xFF && buf[1] === 0xD8 && buf[2] === 0xFF) return true; // JPEG
+  if (buf[0] === 0x89 && buf[1] === 0x50 && buf[2] === 0x4E && buf[3] === 0x47) return true; // PNG
+  return false;
+}
+// הורדת תמונה מהשרת עצמו. מחזיר { body, contentType } או null בכל כשל
+// (רשת, סטטוס לא תקין, תוכן שאינו תמונה, מעל התקרה) — אף פעם לא זורק.
+async function tgDownloadImage(url) {
+  try {
+    if (imgTransport) {
+      const r = await imgTransport(url);
+      if (!r || !r.body) return null;
+      const body = Buffer.isBuffer(r.body) ? r.body : Buffer.from(r.body);
+      if (!body.length || body.length > TG_IMG_MAX_BYTES) return null;
+      if (!tgIsImageBytes(body, r.contentType)) return null;
+      return { body, contentType: String(r.contentType || 'image/jpeg') };
+    }
+    const resp = await fetch(url, {
+      headers: { 'User-Agent': TG_IMG_BROWSER_UA, 'Accept': 'image/avif,image/webp,image/*,*/*;q=0.8' },
+      redirect: 'follow',
+      signal: AbortSignal.timeout(12000)
+    });
+    if (!resp.ok) return null;
+    const clen = Number(resp.headers.get('content-length') || 0);
+    if (clen > TG_IMG_MAX_BYTES) return null;
+    const body = Buffer.from(await resp.arrayBuffer());
+    if (!body.length || body.length > TG_IMG_MAX_BYTES) return null;
+    const contentType = resp.headers.get('content-type') || '';
+    if (!tgIsImageBytes(body, contentType)) return null;
+    return { body, contentType: contentType || 'image/jpeg' };
+  } catch (e) { return null; }
+}
+// sendPhoto עם העלאת קובץ (multipart/form-data, שדה photo בשם deal.jpg) —
+// אותו כיתוב ואותו כפתור כמו בשליחה לפי כתובת.
+async function tgSendPhotoUpload(chatId, img, caption, extra) {
+  if (!tgTokenSet()) { const e = new Error('tg_not_configured'); e.code = 'tg_not_configured'; throw e; }
+  if (tgTransport) {
+    return tgTransport('sendPhoto', Object.assign({
+      chat_id: chatId, caption, parse_mode: 'HTML',
+      photo_upload: true, photo_name: 'deal.jpg', photo_bytes: img.body.length
+    }, extra || {}));
+  }
+  const fd = new FormData();
+  fd.append('chat_id', String(chatId));
+  if (caption) fd.append('caption', caption);
+  fd.append('parse_mode', 'HTML');
+  if (extra && extra.reply_markup) fd.append('reply_markup', JSON.stringify(extra.reply_markup));
+  const type = /^image\//i.test(img.contentType || '') ? img.contentType : 'image/jpeg';
+  fd.append('photo', new Blob([img.body], { type }), 'deal.jpg');
+  const resp = await fetch(TELEGRAM_API_BASE + '/bot' + TELEGRAM_BOT_TOKEN + '/sendPhoto', { method: 'POST', body: fd });
+  let json = null;
+  try { json = await resp.json(); } catch (e) { /* גוף לא JSON */ }
+  if (!json || !json.ok) {
+    const err = new Error('tg_api_error: ' + String((json && json.description) || ('HTTP ' + resp.status)).slice(0, 160));
+    err.code = 'tg_api_error';
+    throw err;
+  }
+  return json.result;
+}
+function tgImageHost(u) {
+  try { return new URL(String(u)).hostname || null; } catch (e) { return null; }
+}
+function tgErrText(e) { return String((e && e.message) || e || 'unknown').slice(0, 120); }
+// אבחון ניסיון הפרסום האחרון — נשמר ב־store ומוצג ב־telegram-status.
+function tgDealDiagRecord(d) {
+  try {
+    cashbackStore.data.lastDealDiag = d;
+    cashbackStore.save();
+  } catch (_) { /* אבחון בלבד — לא מפיל פרסום */ }
+}
+function tgLastDealDiag() {
+  const d = cashbackStore.data.lastDealDiag;
+  return (d && typeof d === 'object') ? d : null;
+}
+// שמות השדות של המוצר הראשון מהמשיכה האחרונה של product.query —
+// לראות אם בכלל יש שדה תמונה בתשובה החיה, ואיך קוראים לו.
+function tgFirstProductKeys() {
+  const k = cashbackStore.data.firstProductKeys;
+  return Array.isArray(k) ? k : [];
+}
 // מצרף פרמטר תת־מעקב (af=CB-xxxx) לקישור, כמו שהאפליקציה עושה.
 function tgAppendSub(link, sub) {
   if (!link || !sub) return link;
@@ -3643,12 +3795,26 @@ function tgDealText(title, price, link) {
   lines.push('🔥 ' + (title ? '<b>' + tgEsc(title) + '</b>' : '<b>מבצע חדש ב־AliExpress!</b>'));
   if (price) lines.push('💰 מחיר: ' + tgEsc(price));
   lines.push('🛒 לקנייה: ' + tgEsc(link));
+  // שורת "חבר מביא חבר" בסוף כל פרסום מבצע (1.10.3) — רק כשתוכנית
+  // ההפניות פעילה (בונוס גדול מ־0), עם הסכום הנוכחי מההגדרות.
+  const footer = tgReferralFooter();
+  if (footer) lines.push(footer);
   return lines.join('\n');
+}
+// שורת הסיום של פרסומי המבצעים (1.10.3): שורה אחת קצרה על תוכנית
+// "חבר מביא חבר", עם סכום הבונוס הנוכחי (settings.referralBonusIls).
+// מחזיר '' כשהתוכנית כבויה (בונוס 0) — ואז הפרסום נשאר בדיוק כמו קודם.
+function tgReferralFooter() {
+  const b = Number(cbSettings().referralBonusIls) || 0;
+  if (!(b > 0)) return '';
+  const amt = Number.isInteger(b) ? String(b) : String(Math.round(b * 100) / 100);
+  return '👥 חבר מביא חבר: הזמן חבר לקנות וקבל ₪' + amt + ' בונוס על הקנייה הראשונה שלו — הקוד שלך מחכה באפליקציה';
 }
 // כיתוב לתמונה (sendPhoto) — אותו טקסט מבצע בדיוק, אבל כיתובי טלגרם
 // מוגבלים ל־1024 תווים. מקצרים את הכותרת הגולמית (לפני ה־escape) עד
 // שהטקסט נכנס, כדי לא לחתוך תג HTML או ישות באמצע. הטקסטים שלנו קצרים
-// בהרבה מהמגבלה — זה רק שומר סף.
+// בהרבה מהמגבלה — זה רק שומר סף. גם שורת ה"חבר מביא חבר" (1.10.3)
+// בטוחה: היא נבנית מחדש שלמה בכל סיבוב, והכותרת סופגת את כל הקיצור.
 function tgDealCaption(title, price, link) {
   let t = String(title || '');
   let text = tgDealText(t, price, link);
@@ -3665,17 +3831,49 @@ async function tgPostDeal(opts) {
   const link = await tgTrackedDealLink(String(opts.url || '').trim(), opts.sub || '');
   const markup = { reply_markup: { inline_keyboard: [[{ text: '🛒 לקנייה', url: link }]] } };
   // 1.10.1: כשיש תמונת מוצר — מפרסמים אותה עם הטקסט ככיתוב (sendPhoto).
-  // אם אין תמונה או שהשליחה נכשלת (כתובת שבורה, טלגרם דוחה) — נופלים
-  // להודעת טקסט רגילה, כדי לא לאבד את המבצע בגלל תמונה.
+  // 1.10.3: אם השליחה לפי כתובת נכשלת — מורידים את התמונה בעצמנו ומעלים
+  // אותה כקובץ. אם גם זה נכשל (או שאין תמונה) — נופלים להודעת טקסט
+  // רגילה, כדי לא לאבד את המבצע בגלל תמונה. כל ניסיון נרשם באבחון
+  // (lastDealDiag) — עם שם המארח של התמונה בלבד, בלי הכתובת המלאה.
   const image = String(opts.image || '').trim();
-  if (image) {
-    try {
-      await tgSendPhoto(groupId, image, tgDealCaption(opts.title, opts.price, link), markup);
-      return link;
-    } catch (e) { /* נופלים לטקסט — המבצע לא הולך לאיבוד */ }
+  const diag = {
+    at: Date.now(),
+    source: opts.source === 'auto' ? 'auto' : 'manual',
+    productTitle: String(opts.title || '').slice(0, 40),
+    imageFound: !!image,
+    imageHost: image ? tgImageHost(image) : null,
+    photoByUrl: 'not-tried',
+    photoByUpload: 'not-tried',
+    postedAs: 'text'
+  };
+  try {
+    if (image) {
+      const caption = tgDealCaption(opts.title, opts.price, link);
+      try {
+        await tgSendPhoto(groupId, image, caption, markup);
+        diag.photoByUrl = 'ok';
+        diag.postedAs = 'photo-url';
+        return link;
+      } catch (e) {
+        diag.photoByUrl = tgErrText(e);
+        try {
+          const img = await tgDownloadImage(image);
+          if (!img) throw new Error('download_failed');
+          await tgSendPhotoUpload(groupId, img, caption, markup);
+          diag.photoByUpload = 'ok';
+          diag.postedAs = 'photo-upload';
+          return link;
+        } catch (e2) {
+          diag.photoByUpload = tgErrText(e2);
+        }
+      }
+    }
+    await tgSend(groupId, tgDealText(opts.title, opts.price, link), markup);
+    diag.postedAs = 'text';
+    return link;
+  } finally {
+    tgDealDiagRecord(diag);
   }
-  await tgSend(groupId, tgDealText(opts.title, opts.price, link), markup);
-  return link;
 }
 // התראה פרטית לדוד בלבד. מחזיר true/false, אף פעם לא זורק.
 async function tgNotifyOwner(text) {
@@ -3816,7 +4014,8 @@ async function handleTelegramWebhook(req, res) {
 // בדיוק (tgDealText + כפתור 🛒 לקנייה).
 // כללים: טיק מתזמן כל שעה כשהשרת רץ; בכל טיק מתפרסם מבצע אחד לכל היותר
 // (לכן אין "מנות" ואין צורך בהשהיות בין שליחות). פרסום רק אם: הדגל
-// פעיל, מזהה הקבוצה ידוע, שעון ישראל בין 09:00 ל־21:00, והמכסה היומית
+// פעיל, מזהה הקבוצה ידוע, שעון ישראל בתוך שעות הפעילות המוגדרות
+// (ברירת מחדל 09:00–21:00; ניתנות לעריכה מדף ההגדרות מ־1.10.3), והמכסה היומית
 // (ברירת מחדל 4) לא נוצלה. אותו מוצר לא מתפרסם שוב תוך 30 יום. שגיאת
 // 429 של טלגרם עוצרת את הריצה — מנסים שוב בטיק הבא, בלי סערת ניסיונות.
 // המצב נשמר ב־cashbackStore.data.autoDeals (שורד הפעלה מחדש כמו שאר
@@ -3827,18 +4026,23 @@ const TG_DEAL_TICK_MS = 60 * 60 * 1000;          // טיק כל שעה
 const TG_DEAL_FIRST_DELAY_MS = 3 * 60 * 1000;    // טיק ראשון ~3 דקות אחרי עליית השרת
 const TG_DEAL_REPOST_DAYS = 30;                  // אותו מוצר — לא שוב תוך 30 יום
 const TG_DEAL_DEFAULT_LIMIT = 4;                 // מכסה יומית ברירת מחדל
-const TG_DEAL_HOUR_START = 9;                    // שעות פעילות (ישראל): 09:00–21:00
-const TG_DEAL_HOUR_END = 21;
+const TG_DEAL_HOUR_START = 9;                    // שעת התחלה ברירת מחדל (ישראל) — ניתנת לעריכה מדף ההגדרות (1.10.3)
+const TG_DEAL_HOUR_END = 21;                     // שעת סיום ברירת מחדל (לא כולל; 24 = חצות)
 let tgDealNowFn = () => Date.now();              // לבדיקות בלבד — שעון מוזרק
 function tgDealNow() { return tgDealNowFn(); }
 function tgAutoDealState() {
   const d = cashbackStore.data;
   if (!d.autoDeals || typeof d.autoDeals !== 'object') {
-    d.autoDeals = { enabled: true, dailyLimit: TG_DEAL_DEFAULT_LIMIT, posted: [], dayDate: '', dayCount: 0, poolSize: 0, lastTick: 0, lastPost: null };
+    d.autoDeals = { enabled: true, dailyLimit: TG_DEAL_DEFAULT_LIMIT, startHour: TG_DEAL_HOUR_START, endHour: TG_DEAL_HOUR_END, posted: [], dayDate: '', dayCount: 0, poolSize: 0, lastTick: 0, lastPost: null };
   }
   const st = d.autoDeals;
   if (typeof st.enabled !== 'boolean') st.enabled = true;
   if (typeof st.dailyLimit !== 'number' || !(st.dailyLimit > 0)) st.dailyLimit = TG_DEAL_DEFAULT_LIMIT;
+  // שעות פעילות ניתנות לעריכה מדף ההגדרות (1.10.3): התחלה 0–23,
+  // סיום 1–24 (24 = חצות), וההתחלה חייבת להיות לפני הסיום.
+  if (typeof st.startHour !== 'number' || !(st.startHour >= 0 && st.startHour <= 23)) st.startHour = TG_DEAL_HOUR_START;
+  if (typeof st.endHour !== 'number' || !(st.endHour >= 1 && st.endHour <= 24)) st.endHour = TG_DEAL_HOUR_END;
+  if (!(st.startHour < st.endHour)) { st.startHour = TG_DEAL_HOUR_START; st.endHour = TG_DEAL_HOUR_END; }
   if (!Array.isArray(st.posted)) st.posted = [];
   if (typeof st.dayDate !== 'string') st.dayDate = '';
   if (typeof st.dayCount !== 'number') st.dayCount = 0;
@@ -3933,7 +4137,16 @@ async function aeFetchHotProducts() {
     fs.mkdirSync(dir, { recursive: true });
     fs.writeFileSync(path.join(dir, 'products-raw-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json'), JSON.stringify(resp, null, 1));
   } catch (e) { /* דיבוג בלבד — לא מפיל משיכת מוצרים */ }
-  return aeExtractProductArray(resp).map(aeNormHotProduct).filter(p => p.id && p.url);
+  // אבחון (1.10.3): שמות השדות של המוצר הראשון בתשובה — נשמרים ב־store
+  // ומוצגים ב־telegram-status, כדי לראות אם יש בכלל שדה תמונה בתשובה
+  // החיה ואיך קוראים לו (בלי ערכים, רק שמות שדות).
+  const rawList = aeExtractProductArray(resp);
+  try {
+    const first = rawList && rawList[0];
+    cashbackStore.data.firstProductKeys = (first && typeof first === 'object') ? Object.keys(first) : [];
+    cashbackStore.save();
+  } catch (e) { /* אבחון בלבד */ }
+  return rawList.map(aeNormHotProduct).filter(p => p.id && p.url);
 }
 let tgDealRunning = false;
 async function tgPostOneAutoDeal(opts) {
@@ -3946,7 +4159,7 @@ async function tgPostOneAutoDeal(opts) {
   if (!aeConfigured()) return { posted: 0, skipped: 'ae_not_configured' };
   if (!manual) {
     const hour = parseInt(israelParts(tgDealNow()).time.slice(0, 2), 10);
-    if (!(hour >= TG_DEAL_HOUR_START && hour < TG_DEAL_HOUR_END)) return { posted: 0, skipped: 'quiet_hours' };
+    if (!(hour >= st.startHour && hour < st.endHour)) return { posted: 0, skipped: 'quiet_hours' };
     if (st.dayCount >= st.dailyLimit) return { posted: 0, skipped: 'daily_limit' };
   }
   if (tgDealRunning) return { posted: 0, skipped: 'already_running' };
@@ -3963,7 +4176,7 @@ async function tgPostOneAutoDeal(opts) {
     }
     let link;
     try {
-      link = await tgPostDeal({ url: cand.url, title: cand.title, price: cand.priceText, image: cand.image });
+      link = await tgPostDeal({ url: cand.url, title: cand.title, price: cand.priceText, image: cand.image, source: 'auto' });
     } catch (e) {
       // 429 של טלגרם: עוצרים כאן. המוצר לא מסומן כפורסם, והטיק הבא ינסה שוב.
       if (/429|too many requests/i.test(String((e && e.message) || ''))) return { posted: 0, error: 'tg_rate_limited', poolSize: products.length };
@@ -3986,6 +4199,8 @@ function tgAutoDealStatusJson() {
   return {
     enabled: st.enabled,
     dailyLimit: st.dailyLimit,
+    startHour: st.startHour,
+    endHour: st.endHour,
     postedToday: tgDealSyncDay(st),
     poolSize: st.poolSize || 0,
     postedTotal: st.posted.length,
@@ -4041,6 +4256,21 @@ function tgAutoDealSetLimit(n) {
   try { cashbackStore.save(); } catch (_) {}
   return tgAutoDealStatusJson();
 }
+// שינוי שעות הפעילות מדף ההגדרות (1.10.3): התחלה 0–23, סיום 1–24
+// (24 = חצות), וההתחלה חייבת להיות לפני הסיום. ערכים לא תקינים —
+// מחזיר null ושום דבר לא נשמר (דף ההגדרות מציג שגיאה).
+function tgAutoDealSetHours(start, end) {
+  const s = parseInt(start, 10);
+  const e = parseInt(end, 10);
+  if (!isFinite(s) || !isFinite(e) || s < 0 || s > 23 || e < 1 || e > 24 || !(s < e)) return null;
+  const st = tgAutoDealState();
+  st.startHour = s;
+  st.endHour = e;
+  try { cashbackStore.save(); } catch (_) {}
+  return tgAutoDealStatusJson();
+}
+// תווית שעה לתצוגה: 9 ← "09:00", 24 ← "24:00".
+function tgHourLabel(h) { return String(h).padStart(2, '0') + ':00'; }
 function tgAutoDealSkipHe(r) {
   if (r && r.error === 'tg_rate_limited') return 'טלגרם הגביל זמנית את השליחה (429). לא פורסם כלום — נסה שוב מאוחר יותר.';
   const s = r && r.skipped;
@@ -4322,6 +4552,7 @@ ${(() => {
   const lines = [];
   lines.push('<p>הפרסום האוטומטי: ' + (a.enabled ? '<b>פעיל</b> ✓' : '<b>כבוי</b> ✗') + '</p>');
   lines.push('<p class="small">פורסמו היום: ' + cbEscapeHtml(a.postedToday) + ' מתוך ' + cbEscapeHtml(a.dailyLimit) + ' ביום</p>');
+  lines.push('<p class="small">שעות פעילות: ' + cbEscapeHtml(tgHourLabel(a.startHour)) + '–' + cbEscapeHtml(tgHourLabel(a.endHour)) + ' (שעון ישראל)</p>');
   lines.push('<p class="small">גודל מאגר המוצרים החמים: ' + (a.poolSize ? cbEscapeHtml(a.poolSize) + ' מוצרים' : 'עדיין לא נמשך (יימשך בפרסום הראשון)') + '</p>');
   if (a.lastPost) lines.push('<p class="small">פרסום אחרון: ' + cbEscapeHtml(new Date(a.lastPost.ts).toLocaleString('he-IL')) + (a.lastPost.manual ? ' (ידני)' : ' (אוטומטי)') + '</p>');
   if (!a.tokenSet) lines.push('<p class="small">⚠️ הבוט לא מוגדר (חסר TELEGRAM_BOT_TOKEN) — הפרסום לא ירוץ.</p>');
@@ -4351,10 +4582,36 @@ ${(() => {
 </label>
 <button type="submit">שמור מכסה יומית</button>
 </form>
+<form method="POST" action="/cashback/setup/autodeal-hours">
+<label>קוד ניהול:
+<input type="password" name="adminCode" autocomplete="off">
+</label>
+<label>משעה:
+<input type="number" name="startHour" min="0" max="23" value="${tgAutoDealState().startHour}">
+</label>
+<label>עד שעה (24 = חצות):
+<input type="number" name="endHour" min="1" max="24" value="${tgAutoDealState().endHour}">
+</label>
+<button type="submit">שמור שעות פעילות</button>
+</form>
 <p class="small">איך זה עובד: הבוט מושך מוצרים חמים מ־AliExpress ומפרסם לבד
-בקבוצה, עד ${cbEscapeHtml(tgAutoDealState().dailyLimit)} מבצעים ביום, רק בין 09:00 ל־21:00.
+בקבוצה, עד ${cbEscapeHtml(tgAutoDealState().dailyLimit)} מבצעים ביום, רק בין ${cbEscapeHtml(tgHourLabel(tgAutoDealState().startHour))} ל־${cbEscapeHtml(tgHourLabel(tgAutoDealState().endHour))}.
 אותו מוצר לא מתפרסם שוב תוך 30 יום. הכפתור הידני מפרסם מיד מבצע אחד —
 גם מחוץ לשעות וגם כשהפרסום האוטומטי כבוי.</p>
+</div>
+<div class="card">
+<h2 style="font-size:19px;margin-top:0">קישור ההזמנה הראשי שלי 🔗</h2>
+<p>קישור אישי שלך לשליחה לחברים: מי שנרשם דרכו וקונה פעם ראשונה —
+מזכה אותך בבונוס "חבר מביא חבר".</p>
+<p class="small">⏳ שים לב, תנאי הבונוס: הקישור תקף ל־3 ימים בלבד מרגע
+היצירה. חבר שלא נרשם תוך 3 ימים — לא תקבל עליו בונוס. כשתרצה לשלוח
+שוב, צור כאן קישור חדש.</p>
+<form method="POST" action="/cashback/setup/my-invite-link">
+<label>קוד ניהול:
+<input type="password" name="adminCode" autocomplete="off">
+</label>
+<button type="submit">צור את קישור ההזמנה שלי</button>
+</form>
 </div>
 </body></html>`;
 }
@@ -4451,6 +4708,99 @@ a{color:#FFD54F}
 <p><a href="/cashback/setup">חזרה לטופס ההגדרות</a></p>
 </body></html>`;
 }
+// ---------- דף הצטרפות ציבורי מקישור הזמנה (חדש ב־1.10.4) ----------
+// GET /cashback/join?ref&exp&sig — דף HTML ציבורי בעברית, בלי JavaScript.
+// קישור תקף: טופס הרשמה עם ref/exp/sig נסתרים (החתימה נבדקת שוב בשרת
+// בעת ההרשמה עצמה). קישור פג/מזויף/קוד לא קיים: הודעה ברורה שהבונוס
+// פג, וטופס הרשמה רגיל בלי שדות נסתרים — ההרשמה תמיד אפשרית.
+function cbJoinPageHtml(o) {
+  const hidden = o.valid
+    ? '<input type="hidden" name="ref" value="' + cbEscapeHtml(o.ref) + '">\n<input type="hidden" name="exp" value="' + cbEscapeHtml(o.exp) + '">\n<input type="hidden" name="sig" value="' + cbEscapeHtml(o.sig) + '">'
+    : '';
+  const head = o.valid
+    ? '<h1>הוזמנת להצטרף ל־Cash Me Back 🎁</h1>\n'
+      + '<p>חבר הזמין אותך — נרשמים עכשיו ומקבלים קאשבק על קניות ב־AliExpress</p>\n'
+      + '<p>קוד המזמין: <b dir="ltr">' + cbEscapeHtml(o.ref) + '</b></p>\n'
+      + '<p>⏳ קישור זה תקף להצטרפות עם בונוס עד ' + cbEscapeHtml(cbInviteExpiryHe(o.exp)) + '</p>\n'
+      + '<p class="small">תנאי הבונוס: קישור ההזמנה תקף ל־3 ימים בלבד מהיום שבו הוא נוצר. '
+      + 'אם נרשמים דרכו בתוך 3 הימים — החבר שהזמין אותך יקבל את בונוס "חבר מביא חבר" '
+      + 'כשתעשה את הקנייה הראשונה שלך. אחרי 3 ימים הקישור כבר לא נותן בונוס.</p>'
+    : '<h1>הצטרפות ל־Cash Me Back 💸</h1>\n'
+      + '<p class="warn">⌛ הקישור לבונוס פג תוקף — עדיין אפשר להירשם רגיל</p>\n'
+      + '<p class="small">קישור הזמנה תקף לבונוס רק 3 ימים מהיום שבו הוא נוצר, והקישור '
+      + 'שהגעת דרכו כבר לא בתוקף (או שהקוד לא נמצא). ההרשמה כאן היא הרשמה רגילה, '
+      + 'בלי בונוס למזמין. אם חשוב לך הבונוס — בקש מהחבר קישור הזמנה חדש.</p>';
+  return `<!DOCTYPE html>
+<html lang="he" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>הצטרפות ל־Cash Me Back</title>
+<style>
+body{font-family:Arial,sans-serif;background:#121212;color:#F5F5F5;margin:16px;line-height:1.6}
+h1{font-size:24px}
+.card{background:#1A1A1A;border:1px solid #333;border-radius:10px;padding:14px;margin-top:12px;max-width:640px}
+label{display:block;margin-top:12px}
+input{font-size:16px;padding:10px;margin-top:4px;border-radius:8px;border:1px solid #444;background:#1E1E1E;color:#F5F5F5;width:96%}
+button{font-size:18px;background:#2E7D32;color:#F5F5F5;border:none;cursor:pointer;padding:12px 22px;border-radius:8px;margin-top:18px}
+.small{color:#BDBDBD;font-size:14px}
+.warn{color:#FFD54F;font-size:18px}
+</style></head><body>
+${head}
+<div class="card">
+<form method="POST" action="/cashback/register">
+${hidden}
+<label>שם:
+<input type="text" name="name" autocomplete="name">
+</label>
+<label>מספר טלפון:
+<input type="tel" name="phone" dir="ltr" autocomplete="tel" placeholder="05x-xxxxxxx">
+</label>
+<button type="submit">הצטרפות</button>
+</form>
+</div>
+</body></html>`;
+}
+// דף תוצאה להרשמה שבאה מטופס HTML (דף ההצטרפות) — הצלחה או שגיאה.
+function cbJoinResultHtml(ok, title, innerHtml) {
+  return `<!DOCTYPE html>
+<html lang="he" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${cbEscapeHtml(title)} — Cash Me Back</title>
+<style>
+body{font-family:Arial,sans-serif;background:#121212;color:#F5F5F5;margin:16px;line-height:1.6}
+.ok{color:#A5D6A7;font-size:24px}.err{color:#EF9A9A;font-size:22px}
+.card{background:#1A1A1A;border:1px solid #333;border-radius:10px;padding:14px;margin-top:12px;max-width:640px;word-break:break-all}
+</style></head><body>
+<p class="${ok ? 'ok' : 'err'}">${cbEscapeHtml(title)}</p>
+<div class="card">${innerHtml}</div>
+</body></html>`;
+}
+// דף התוצאה של "קישור ההזמנה הראשי שלי" מדף ההגדרות (1.10.4): הקישור
+// כטקסט פשוט לבחירה והעתקה, תאריך התוקף, ותנאי 3 הימים — כתוב ברור.
+function cbInviteLinkResultHtml(owner, link) {
+  return `<!DOCTYPE html>
+<html lang="he" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>קישור ההזמנה שלי — קאשבק</title>
+<style>
+body{font-family:Arial,sans-serif;background:#121212;color:#F5F5F5;margin:16px;line-height:1.6}
+.ok{color:#A5D6A7;font-size:24px}
+.card{background:#1A1A1A;border:1px solid #333;border-radius:10px;padding:14px;margin-top:12px;max-width:640px;word-break:break-all}
+.small{color:#BDBDBD;font-size:14px}
+a{color:#FFD54F}
+</style></head><body>
+<p class="ok">קישור ההזמנה שלך מוכן ✓</p>
+<div class="card">
+<p>הקישור האישי שלך (של <b dir="ltr">${cbEscapeHtml(owner.code)}</b>) — בחר, העתק ושלח לחברים:</p>
+<p dir="ltr">${cbEscapeHtml(link.url)}</p>
+<p>⏳ הקישור תקף להצטרפות עם בונוס עד ${cbEscapeHtml(cbInviteExpiryHe(link.expiresAt))}</p>
+<p class="small">תנאי הבונוס, כתוב ברור: הקישור תקף ל־3 ימים בלבד. חבר שנרשם
+דרך הקישור בתוך 3 הימים יזכה אותך בבונוס "חבר מביא חבר" כשייעשה את
+הקנייה הראשונה שלו. אחרי 3 ימים הקישור כבר לא נותן בונוס — כשתרצה
+לשלוח שוב, צור כאן קישור חדש.</p>
+</div>
+<p><a href="/cashback/setup">חזרה לטופס ההגדרות</a></p>
+</body></html>`;
+}
 
 async function handleCashback(req, res, url) {
   const p = url.pathname;
@@ -4465,6 +4815,27 @@ async function handleCashback(req, res, url) {
       return sendJson(res, 200, Object.assign({ ok: true }, cbPublicConfig()));
     }
 
+    // קישור הזמנה אישי חתום (1.10.4) — הזדהות בדיוק כמו /cashback/me:
+    // code+token ב־query (האפליקציה שומרת קוד+טוקן מההרשמה, לא טלפון).
+    // מחזיר { url, expiresAt } — הקישור תקף ל־3 ימים בלבד. זיהוי שגוי → 401.
+    if (req.method === 'GET' && p === '/cashback/invite-link') {
+      const u = cbAuth(url.searchParams.get('code'), url.searchParams.get('token'));
+      if (!u) return sendJson(res, 401, { error: 'התחברות לא תקינה — צריך קוד וטוקן של משתמש רשום' });
+      const link = cbMakeInviteLink(req, u.code);
+      return sendJson(res, 200, { ok: true, url: link.url, expiresAt: link.expiresAt, validDays: CB_INVITE_VALID_DAYS });
+    }
+
+    // דף הצטרפות ציבורי מקישור הזמנה (1.10.4) — תמיד 200, גם לקלט פגום:
+    // קישור תקף → טופס עם מפנה; פג/מזויף/לא מוכר → הודעת "פג תוקף" וטופס רגיל.
+    if (req.method === 'GET' && p === '/cashback/join') {
+      const ref = url.searchParams.get('ref') || '';
+      const exp = url.searchParams.get('exp') || '';
+      const sig = url.searchParams.get('sig') || '';
+      const valid = cbInviteCheck(ref, exp, sig);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(cbJoinPageHtml({ valid, ref: cbNormCode(ref), exp, sig }));
+    }
+
     // מצב סוכן ה־API (1.9.3) — לניהול בלבד. לעולם לא כולל את הסוד.
     if (req.method === 'GET' && p === '/cashback/api-status') {
       if (!cbAdminOk(req, null, url)) return sendJson(res, 403, { error: 'קוד ניהול שגוי' });
@@ -4474,7 +4845,7 @@ async function handleCashback(req, res, url) {
     // מצב בוט הטלגרם (1.9.4) — לניהול בלבד. לעולם לא כולל את הטוקן.
     if (req.method === 'GET' && p === '/cashback/telegram-status') {
       if (!cbAdminOk(req, null, url)) return sendJson(res, 403, { error: 'קוד ניהול שגוי' });
-      return sendJson(res, 200, Object.assign(tgStatusJson(), { autoDeals: tgAutoDealStatusJson() }));
+      return sendJson(res, 200, Object.assign(tgStatusJson(), { autoDeals: tgAutoDealStatusJson(), lastDealDiag: tgLastDealDiag(), firstProductKeys: tgFirstProductKeys() }));
     }
 
     if (req.method === 'GET' && p === '/cashback/admin') {
@@ -4688,7 +5059,7 @@ async function handleCashback(req, res, url) {
       const a = tgAutoDealSetEnabled(on);
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(cbTgResultHtml(true, on ? 'הפרסום האוטומטי הופעל ✓' : 'הפרסום האוטומטי כובה',
-        '<p>מעכשיו הבוט ' + (on ? 'יפרסם לבד מבצעים חמים בקבוצה, עד ' + cbEscapeHtml(a.dailyLimit) + ' ביום, בין 09:00 ל־21:00.' : 'לא יפרסם מבצעים לבד. כפתור הפרסום הידני עדיין עובד.') + '</p>'));
+        '<p>מעכשיו הבוט ' + (on ? 'יפרסם לבד מבצעים חמים בקבוצה, עד ' + cbEscapeHtml(a.dailyLimit) + ' ביום, בין ' + cbEscapeHtml(tgHourLabel(a.startHour)) + ' ל־' + cbEscapeHtml(tgHourLabel(a.endHour)) + '.' : 'לא יפרסם מבצעים לבד. כפתור הפרסום הידני עדיין עובד.') + '</p>'));
     }
 
     // מבצעים אוטומטיים: שינוי המכסה היומית מדף ההגדרות (1.9.9) — בלי קוד ובלי GitHub
@@ -4701,19 +5072,72 @@ async function handleCashback(req, res, url) {
       const a = tgAutoDealSetLimit(form.limit);
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(cbTgResultHtml(true, 'המכסה היומית נשמרה ✓',
-        '<p>מעכשיו הבוט יפרסם לבד עד ' + cbEscapeHtml(a.dailyLimit) + ' מבצעים ביום, בין 09:00 ל־21:00. (פורסמו היום עד עכשיו: ' + cbEscapeHtml(a.postedToday) + ')</p>'));
+        '<p>מעכשיו הבוט יפרסם לבד עד ' + cbEscapeHtml(a.dailyLimit) + ' מבצעים ביום, בין ' + cbEscapeHtml(tgHourLabel(a.startHour)) + ' ל־' + cbEscapeHtml(tgHourLabel(a.endHour)) + '. (פורסמו היום עד עכשיו: ' + cbEscapeHtml(a.postedToday) + ')</p>'));
+    }
+
+    // מבצעים אוטומטיים: שינוי שעות הפעילות מדף ההגדרות (1.10.3) — בלי קוד ובלי GitHub
+    if (req.method === 'POST' && p === '/cashback/setup/autodeal-hours') {
+      const form = cbParseForm(await readRawBody(req, MAX_BODY_CASHBACK));
+      if (!cbAdminOk(req, { adminCode: form.adminCode }, url)) {
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbSetupErrorHtml('קוד ניהול שגוי', 'הקוד שהוקלד לא נכון, והשעות לא השתנו.'));
+      }
+      const a = tgAutoDealSetHours(form.startHour, form.endHour);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      if (!a) {
+        return res.end(cbSetupErrorHtml('שעות לא תקינות', 'שעת ההתחלה צריכה להיות בין 0 ל־23, שעת הסיום בין 1 ל־24 (24 = חצות), ושעת ההתחלה לפני שעת הסיום. השעות לא השתנו.'));
+      }
+      return res.end(cbTgResultHtml(true, 'שעות הפעילות נשמרו ✓',
+        '<p>מעכשיו הבוט יפרסם לבד מבצעים רק בין ' + cbEscapeHtml(tgHourLabel(a.startHour)) + ' ל־' + cbEscapeHtml(tgHourLabel(a.endHour)) + ' (שעון ישראל). כפתור הפרסום הידני עדיין מפרסם מיד, בכל שעה.</p>'));
+    }
+
+    // קישור ההזמנה הראשי של דוד (1.10.4): יוצר קישור חתום טרי למשתמש
+    // הראשון שנרשם (CB-1001) ומציג אותו כטקסט פשוט להעתקה, עם תאריך
+    // התוקף ותנאי 3 הימים. קוד ניהול שגוי → 403; אין משתמשים → דף שגיאה.
+    if (req.method === 'POST' && p === '/cashback/setup/my-invite-link') {
+      const form = cbParseForm(await readRawBody(req, MAX_BODY_CASHBACK));
+      if (!cbAdminOk(req, { adminCode: form.adminCode }, url)) {
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbSetupErrorHtml('קוד ניהול שגוי', 'הקוד שהוקלד לא נכון, והקישור לא נוצר.'));
+      }
+      const users = cbUsers();
+      if (!users.length) {
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbSetupErrorHtml('עדיין אין משתמשים רשומים', 'קודם צריך להירשם באפליקציית Cash Me Back (המשתמש הראשון הוא אתה) — ואז לחזור לכאן וליצור את קישור ההזמנה.'));
+      }
+      const owner = users.slice().sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))[0];
+      const link = cbMakeInviteLink(req, owner.code);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(cbInviteLinkResultHtml(owner, link));
     }
 
     if (req.method === 'POST' && p === '/cashback/register') {
-      const body = await readBody(req, MAX_BODY_CASHBACK);
+      // 1.10.4: טופס דף ההצטרפות (/cashback/join) שולח
+      // application/x-www-form-urlencoded — מקבלים גם אותו ומחזירים לו
+      // דף HTML; בקשות ה־JSON של האפליקציה ממשיכות בדיוק כרגיל.
+      const isForm = String(req.headers['content-type'] || '').includes('application/x-www-form-urlencoded');
+      const body = isForm ? cbParseForm(await readRawBody(req, MAX_BODY_CASHBACK)) : await readBody(req, MAX_BODY_CASHBACK);
+      const fail = (status, msg) => {
+        if (isForm) {
+          res.writeHead(status, { 'Content-Type': 'text/html; charset=utf-8' });
+          return res.end(cbJoinResultHtml(false, 'ההרשמה לא הצליחה', '<p>' + cbEscapeHtml(msg) + '</p>'));
+        }
+        return sendJson(res, status, { error: msg });
+      };
       const name = cleanText(body.name, 60);
       const phone = normalizePhone(body.phone);
-      if (!name) return sendJson(res, 400, { error: 'צריך שם' });
-      if (!validPhone(phone)) return sendJson(res, 400, { error: 'מספר טלפון לא תקין' });
-      if (rateLimited('cashback:register:' + phone, 30, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי בקשות, נסה שוב מאוחר יותר' });
+      if (!name) return fail(400, 'צריך שם');
+      if (!validPhone(phone)) return fail(400, 'מספר טלפון לא תקין');
+      if (rateLimited('cashback:register:' + phone, 30, 60 * 60 * 1000)) return fail(429, 'יותר מדי בקשות, נסה שוב מאוחר יותר');
       // "חבר מביא חבר" (1.10.0): קוד מפנה אופציונלי בגוף — ref או referredBy.
       // קוד לא תקין או עצמי מתעלמים ממנו בשקט וההרשמה מצליחה כרגיל.
-      const rawRef = body.ref !== undefined ? body.ref : body.referredBy;
+      let rawRef = body.ref !== undefined ? body.ref : body.referredBy;
+      // קישור הזמנה חתום (1.10.4): אם הגיעו exp/sig (מטופס ההצטרפות) —
+      // מאמתים חתימה ותוקף בצד השרת; פג/מזויף/קוד לא קיים → המפנה נופל
+      // וההרשמה ממשיכה כהרשמה רגילה. בלי exp/sig — נתיב הקוד הרגיל, כרגיל.
+      if (body.exp !== undefined || body.sig !== undefined) {
+        if (!cbInviteCheck(rawRef, body.exp, body.sig)) rawRef = null;
+      }
       const token = crypto.randomBytes(24).toString('hex');
       let u = cbUserByPhone(phone);
       if (!u) {
@@ -4728,6 +5152,15 @@ async function handleCashback(req, res, url) {
         if (!u.referredBy) { const ref = cbResolveReferrer(rawRef, u); if (ref) u.referredBy = ref; }
       }
       cashbackStore.save();
+      if (isForm) {
+        // תשובת HTML להרשמה מדף ההצטרפות (1.10.4): הקוד האישי + הסבר
+        // קצר איך מתחברים באפליקציה עם אותו טלפון.
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbJoinResultHtml(true, 'נרשמת בהצלחה ✓',
+          '<p>הקוד האישי שלך: <b dir="ltr">' + cbEscapeHtml(u.code) + '</b></p>'
+          + '<p>עכשיו פתח את אפליקציית Cash Me Back והירשם בה עם אותו מספר טלפון — תקבל את אותו קוד, והקאשבק יתחיל להיצבר לך.</p>'
+          + (u.referredBy ? '<p>הצטרפת דרך חבר (<b dir="ltr">' + cbEscapeHtml(u.referredBy) + '</b>) — הבונוס שלו יתקבל כשתעשה את הקנייה הראשונה שלך 🎁</p>' : '')));
+      }
       return sendJson(res, 200, { ok: true, user: publicCbUser(u), token, balances: cbBalances(u.code) });
     }
 
@@ -4874,7 +5307,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.10.2',
+      version: '1.10.4',
       services: [
         { name: 'statusone', version: '1.8.0', basePath: '/' },
         { name: 'barber-queue', version: '1.0.0', basePath: '/api' },
@@ -4929,18 +5362,20 @@ if (require.main === module) {
     const auto = aeStartAutoSync();
     console.log('סנכרון AE אוטומטי: ' + (auto.enabled ? ('פעיל, כל ' + auto.intervalHours + ' שעות') : 'כבוי (API לא מוגדר או AE_SYNC_INTERVAL_HOURS=0)'));
     // מבצעים אוטומטיים לטלגרם (1.9.8): טיק ראשון ~3 דקות אחרי העלייה,
-    // ואז כל שעה — מפרסם רק אם הדגל פעיל, הקבוצה ידועה, בשעות 09:00–21:00
+    // ואז כל שעה — מפרסם רק אם הדגל פעיל, הקבוצה ידועה, בשעות הפעילות
+    // המוגדרות (ברירת מחדל 09:00–21:00, ניתנות לעריכה מדף ההגדרות)
     // והמכסה היומית לא נוצלה.
     const deals = tgStartAutoDeals();
-    console.log('מבצעים אוטומטיים לטלגרם: ' + (deals.enabled ? ('פעילים, עד ' + deals.dailyLimit + ' ביום') : 'כבויים מההגדרות') + ' (קבוצה: ' + (deals.groupKnown ? 'ידועה' : 'עדיין לא ידועה') + ')');
+    console.log('מבצעים אוטומטיים לטלגרם: ' + (deals.enabled ? ('פעילים, עד ' + deals.dailyLimit + ' ביום, בין ' + tgHourLabel(deals.startHour) + ' ל־' + tgHourLabel(deals.endHour)) : 'כבויים מההגדרות') + ' (קבוצה: ' + (deals.groupKnown ? 'ידועה' : 'עדיין לא ידועה') + ')');
   });
 }
-module.exports = { server, cashbackStore, handleCashback, cbImportCsv, cbParseCsv, cbBalances, cbMapColumns, cbNormCode, cbBonuses, cbReferralInfo, cbResolveReferrer, cbAddCredit, aeCall, aeSign, aeSyncOrders, aeGenerateLink, aeFindSubCode, aeConfigured, cbAeStatusJson,
+module.exports = { server, cashbackStore, handleCashback, cbImportCsv, cbParseCsv, cbBalances, cbMapColumns, cbNormCode, cbBonuses, cbReferralInfo, cbResolveReferrer, cbAddCredit, cbInviteSig, cbInviteCheck, cbMakeInviteLink, CB_INVITE_VALID_DAYS, aeCall, aeSign, aeSyncOrders, aeGenerateLink, aeFindSubCode, aeConfigured, cbAeStatusJson,
   aeStartAutoSync, aeStopAutoSync, aeAutoSyncTick, aeAutoSyncState, aeSyncIntervalHours, AE_FIRST_SYNC_DELAY_MS,
-  tgCall, tgSend, tgSendPhoto, tgNotifyOwner, tgPostDeal, tgTrackedDealLink, tgDealText, tgDealCaption, tgStatusJson, tgState, tgGroupId, tgOwnerId, tgTokenSet, handleTelegramWebhook,
-  aeFetchHotProducts, aeExtractProductArray, aeNormHotProduct, aeFindImageUrl, aeLooksLikeImageUrl, aeProductIdFromUrl, aeFetchProductInfo, tgAutoDealState, tgAutoDealStatusJson, tgPostOneAutoDeal, tgAutoDealTick, tgStartAutoDeals, tgStopAutoDeals, tgAutoDealSetEnabled, tgAutoDealSetLimit, TG_DEAL_TICK_MS, TG_DEAL_FIRST_DELAY_MS,
+  tgCall, tgSend, tgSendPhoto, tgSendPhotoUpload, tgDownloadImage, tgLastDealDiag, tgReferralFooter, tgNotifyOwner, tgPostDeal, tgTrackedDealLink, tgDealText, tgDealCaption, tgStatusJson, tgState, tgGroupId, tgOwnerId, tgTokenSet, handleTelegramWebhook,
+  aeFetchHotProducts, aeExtractProductArray, aeNormHotProduct, aeFindImageUrl, aeLooksLikeImageUrl, aeProductIdFromUrl, aeFetchProductInfo, tgAutoDealState, tgAutoDealStatusJson, tgPostOneAutoDeal, tgAutoDealTick, tgStartAutoDeals, tgStopAutoDeals, tgAutoDealSetEnabled, tgAutoDealSetLimit, tgAutoDealSetHours, tgHourLabel, TG_DEAL_TICK_MS, TG_DEAL_FIRST_DELAY_MS,
   __setAutoDealNow: (fn) => { tgDealNowFn = (typeof fn === 'function') ? fn : () => Date.now(); },
   __setTgTransport: (fn) => { tgTransport = fn; },
+  __setImgTransport: (fn) => { imgTransport = fn; },
   __setAeTransport: (fn) => { aeTransport = fn; }, statusStore, barberStore, familyStore, linksStore, attendanceStore, agentStore, shawarmaStore, recipesStore, gabaiStore, guardStore, handleGuard, haversineKm, guardAlertActive, GUARD_ALERT_TTL_MS, GUARD_COOLDOWN_MS, handleGabai, gabaiLineKey, gabaiPublicData, gabaiPublicView, gabaiStripAliyahLine, gabaiCheckAdmin, normalizePhone, validPhone, feedFor, viewsFor, STATUS_TTL_MS, isOwnerPhone, isOwnerUser, isAdminBlocked,
   handleRecipesAi, recipesUsedToday, recipesPromptText, recipesGeminiBody, RECIPES_DAILY_LIMIT,
   __setGeminiTransport: (fn) => { geminiTransport = fn; },

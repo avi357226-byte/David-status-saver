@@ -88,7 +88,7 @@ function orderListResponse(orders) {
     const base = await listen(mod);
     try {
       let r = await get(base, '/health');
-      check('health 1.10.2 + telegramBot not-configured', r.json.version === '1.10.2' && r.json.telegramBot === 'not-configured' && r.json.services.some(s => s.name === 'telegramBot'), JSON.stringify(r.json.version) + '/' + r.json.telegramBot);
+      check('health 1.10.4 + telegramBot not-configured', r.json.version === '1.10.4' && r.json.telegramBot === 'not-configured' && r.json.services.some(s => s.name === 'telegramBot'), JSON.stringify(r.json.version) + '/' + r.json.telegramBot);
       r = await get(base, '/cashback/telegram-status');
       check('telegram-status בלי קוד ניהול → 403', r.status === 403);
       r = await get(base, '/cashback/telegram-status?admin=test-admin');
@@ -671,6 +671,238 @@ function orderListResponse(orders) {
       const ph = photosTo(calls, '-100222333');
       check('חלק ח: ידני — העשרה עם תמונה תחת item_img פורסמה עם תמונה', ph.length === 1 && ph[0].payload.photo === 'https://ae01.alicdn.com/enrich-hidden.jpg', JSON.stringify(calls));
     } finally { await close(mod); }
+  }
+
+  // ---------- חלק ט: העלאת תמונה כקובץ + אבחון + שעות פעילות + שורת חבר מביא חבר (1.10.3) ----------
+  {
+    // יחידה: שורת "חבר מביא חבר" — נוכחת עם הסכום הנוכחי כשהתוכנית פעילה, נעדרת כשהבונוס 0
+    const dirU = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-i0-'));
+    const modU = freshServer(dirU, {});
+    check('חלק ט: שורת חבר מביא חבר — ברירת מחדל ₪5', modU.tgReferralFooter() === '👥 חבר מביא חבר: הזמן חבר לקנות וקבל ₪5 בונוס על הקנייה הראשונה שלו — הקוד שלך מחכה באפליקציה', modU.tgReferralFooter());
+    check('חלק ט: טקסט מבצע כולל את השורה בסוף', modU.tgDealText('מוצר', '$1.00', 'https://s.click.aliexpress.com/e/_x').endsWith('הקוד שלך מחכה באפליקציה'));
+    modU.cashbackStore.data.settings.referralBonusIls = 7;
+    check('חלק ט: הסכום מתעדכן מההגדרות (₪7)', modU.tgReferralFooter().includes('₪7'));
+    modU.cashbackStore.data.settings.referralBonusIls = 0;
+    check('חלק ט: בונוס 0 — אין שורה', modU.tgReferralFooter() === '' && !modU.tgDealText('מוצר', '$1.00', 'https://s.click.aliexpress.com/e/_x').includes('חבר מביא חבר'));
+    modU.cashbackStore.data.settings.referralBonusIls = 5;
+    const capF = modU.tgDealCaption('כותרת '.repeat(400), '$1.00', 'https://s.click.aliexpress.com/e/_x');
+    check('חלק ט: כיתוב ארוך — השורה לא נחתכת, הכותרת מתקצרת', capF.length <= 1024 && capF.includes('👥 חבר מביא חבר') && capF.includes('הקוד שלך מחכה באפליקציה') && capF.includes('https://s.click.aliexpress.com/e/_x'), 'len=' + capF.length);
+  }
+  {
+    // מבצעים אוטומטיים: sendPhoto לפי כתובת נכשל → הורדת התמונה והעלאה כקובץ;
+    // גם העלאה נכשלת → טקסט; אין תמונה → טקסט; הורדה לא־תמונה → טקסט.
+    // כל ניסיון נרשם ב־lastDealDiag ומוצג ב־telegram-status.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-i1-'));
+    const mod = freshServer(dir, { token: true, groupId: '-100222333', ownerId: '555', aeKeys: true });
+    const calls = [];
+    let failUrlPhoto = false, failUpload = false;
+    mod.__setTgTransport(async (method, payload) => {
+      if (method === 'sendPhoto' && typeof payload.photo === 'string' && failUrlPhoto) throw Object.assign(new Error('tg_api_error: Bad Request: wrong file identifier'), { code: 'tg_api_error' });
+      if (method === 'sendPhoto' && payload.photo_upload && failUpload) throw Object.assign(new Error('tg_api_error: Bad Request: failed to get file'), { code: 'tg_api_error' });
+      calls.push({ method, payload });
+      return { message_id: 42 };
+    });
+    const JPEG = Buffer.from([0xFF, 0xD8, 0xFF, 0xE0, 0x00, 0x10, 0x4A, 0x46, 0x49, 0x46]);
+    let imgMode = 'ok'; // ok | html
+    mod.__setImgTransport(async (url) => {
+      if (imgMode === 'html') return { contentType: 'text/html; charset=utf-8', body: Buffer.from('<html>not an image</html>') };
+      return { contentType: 'image/jpeg', body: JPEG };
+    });
+    let hotProducts = [];
+    mod.__setAeTransport(async (url, bodyStr) => {
+      const params = Object.fromEntries(new URLSearchParams(bodyStr));
+      if (params.method === 'aliexpress.affiliate.product.query') {
+        return JSON.stringify({ aliexpress_affiliate_product_query_response: { resp_result: { resp_code: 200, resp_msg: 'success', result: { current_page_no: 1, current_record_count: hotProducts.length, total_record_count: hotProducts.length, products: { product: hotProducts } } } } });
+      }
+      if (params.method === 'aliexpress.affiliate.link.generate') {
+        const src = String(params.urls || '');
+        const id = (src.match(/(\d{6,})/) || [])[1] || 'x';
+        return JSON.stringify({ aliexpress_affiliate_link_generate_response: { resp_result: { resp_code: 200, result: { promotion_links: { promotion_link: [{ promotion_link: 'https://s.click.aliexpress.com/e/_deal' + id, source_value: src }] } } } } });
+      }
+      return orderListResponse([]);
+    });
+    const base = await listen(mod);
+    try {
+      // A) שליחה לפי כתובת נכשלת → הורדה + העלאה כקובץ, עם אבחון מלא
+      hotProducts = [
+        { product_id: 100500901, product_title: 'מצלמה עם תמונה חסומה', product_detail_url: 'https://www.aliexpress.com/item/100500901.html', product_main_image_url: 'https://ae01.alicdn.com/blocked-cam.jpg', target_sale_price: '45.00', target_sale_price_currency: 'USD' }
+      ];
+      failUrlPhoto = true; failUpload = false; imgMode = 'ok';
+      calls.length = 0;
+      const rA = await mod.tgPostOneAutoDeal({ manual: true });
+      const upA = calls.filter(c => c.method === 'sendPhoto' && c.payload.photo_upload);
+      check('חלק ט: כתובת נכשלה — פורסם כהעלאת קובץ', !!rA && rA.posted === 1 && upA.length === 1 && sendsTo(calls, '-100222333').length === 0, JSON.stringify(rA) + ' / ' + JSON.stringify(calls.map(c => c.method)));
+      if (upA.length) {
+        check('חלק ט: ההעלאה — שם קובץ וגודל הבתים', upA[0].payload.photo_name === 'deal.jpg' && upA[0].payload.photo_bytes === JPEG.length, JSON.stringify(upA[0].payload));
+        check('חלק ט: ההעלאה — כיתוב עם כותרת, מחיר ושורת חבר מביא חבר', upA[0].payload.caption.includes('מצלמה עם תמונה חסומה') && upA[0].payload.caption.includes('$45.00') && upA[0].payload.caption.includes('👥 חבר מביא חבר') && upA[0].payload.caption.includes('₪5'), upA[0].payload.caption);
+        const btn = upA[0].payload.reply_markup && upA[0].payload.reply_markup.inline_keyboard && upA[0].payload.reply_markup.inline_keyboard[0] && upA[0].payload.reply_markup.inline_keyboard[0][0];
+        check('חלק ט: ההעלאה — כפתור עם קישור השותפים', !!btn && btn.url === 'https://s.click.aliexpress.com/e/_deal100500901', JSON.stringify(upA[0].payload.reply_markup));
+      }
+      let r = await get(base, '/cashback/telegram-status?admin=test-admin');
+      const dA = r.json.lastDealDiag;
+      check('חלק ט: אבחון — photo-upload עם כל השדות', !!dA && dA.source === 'auto' && dA.imageFound === true && dA.imageHost === 'ae01.alicdn.com' && String(dA.photoByUrl).includes('wrong file identifier') && dA.photoByUpload === 'ok' && dA.postedAs === 'photo-upload' && dA.productTitle === 'מצלמה עם תמונה חסומה' && typeof dA.at === 'number' && dA.at > 0, JSON.stringify(dA));
+      check('חלק ט: firstProductKeys מהמשיכה האחרונה', Array.isArray(r.json.firstProductKeys) && r.json.firstProductKeys.includes('product_main_image_url') && r.json.firstProductKeys.includes('product_id'), JSON.stringify(r.json.firstProductKeys));
+      check('חלק ט: האבחון לא חושף את כתובת התמונה המלאה', JSON.stringify(dA).indexOf('blocked-cam.jpg') === -1, JSON.stringify(dA));
+
+      // B) גם ההעלאה נכשלת → הודעת טקסט מלאה, והאבחון מראה את שתי השגיאות
+      hotProducts = [
+        { product_id: 100500902, product_title: 'רמקול עם תמונה שבורה', product_detail_url: 'https://www.aliexpress.com/item/100500902.html', product_main_image_url: 'https://ae01.alicdn.com/broken2.jpg', target_sale_price: '19.99', target_sale_price_currency: 'USD' }
+      ];
+      failUrlPhoto = true; failUpload = true;
+      calls.length = 0;
+      const rB = await mod.tgPostOneAutoDeal({ manual: true });
+      const txB = sendsTo(calls, '-100222333');
+      check('חלק ט: גם העלאה נכשלה — נפילה לטקסט והמבצע פורסם', !!rB && rB.posted === 1 && txB.length === 1 && txB[0].payload.text.includes('רמקול עם תמונה שבורה'), JSON.stringify(rB) + ' / ' + JSON.stringify(calls.map(c => c.method)));
+      check('חלק ט: טקסט המבצע כולל שורת חבר מביא חבר', txB.length === 1 && txB[0].payload.text.includes('👥 חבר מביא חבר') && txB[0].payload.text.includes('₪5'), txB.length ? txB[0].payload.text : '');
+      r = await get(base, '/cashback/telegram-status?admin=test-admin');
+      const dB = r.json.lastDealDiag;
+      check('חלק ט: אבחון — שתי שגיאות ו־postedAs=text', !!dB && dB.postedAs === 'text' && String(dB.photoByUrl).includes('wrong file identifier') && String(dB.photoByUpload).includes('failed to get file') && dB.imageFound === true, JSON.stringify(dB));
+
+      // C) מוצר בלי תמונה → טקסט, imageFound=false
+      hotProducts = [
+        { product_id: 100500903, product_title: 'כיסוי בלי תמונה', product_detail_url: 'https://www.aliexpress.com/item/100500903.html', target_sale_price: '3.50', target_sale_price_currency: 'USD' }
+      ];
+      failUrlPhoto = false; failUpload = false;
+      calls.length = 0;
+      const rC = await mod.tgPostOneAutoDeal({ manual: true });
+      r = await get(base, '/cashback/telegram-status?admin=test-admin');
+      const dC = r.json.lastDealDiag;
+      check('חלק ט: אין תמונה — טקסט, imageFound=false', !!rC && rC.posted === 1 && sendsTo(calls, '-100222333').length === 1 && !!dC && dC.imageFound === false && dC.imageHost === null && dC.photoByUrl === 'not-tried' && dC.photoByUpload === 'not-tried' && dC.postedAs === 'text', JSON.stringify(dC));
+
+      // D) ההורדה מחזירה תוכן שאינו תמונה → אין ניסיון העלאה, טקסט, download_failed
+      hotProducts = [
+        { product_id: 100500904, product_title: 'שעון עם תמונת HTML', product_detail_url: 'https://www.aliexpress.com/item/100500904.html', product_main_image_url: 'https://ae01.alicdn.com/notimage.jpg', target_sale_price: '12.00', target_sale_price_currency: 'USD' }
+      ];
+      failUrlPhoto = true; imgMode = 'html';
+      calls.length = 0;
+      const rD = await mod.tgPostOneAutoDeal({ manual: true });
+      const upD = calls.filter(c => c.method === 'sendPhoto' && c.payload.photo_upload);
+      r = await get(base, '/cashback/telegram-status?admin=test-admin');
+      const dD = r.json.lastDealDiag;
+      check('חלק ט: הורדה לא־תמונה — בלי העלאה, טקסט, download_failed', !!rD && rD.posted === 1 && upD.length === 0 && sendsTo(calls, '-100222333').length === 1 && !!dD && dD.photoByUpload === 'download_failed' && dD.postedAs === 'text', JSON.stringify(dD) + ' / ' + JSON.stringify(calls.map(c => c.method)));
+      imgMode = 'ok';
+      const dlOk = await mod.tgDownloadImage('https://ae01.alicdn.com/whatever.jpg');
+      check('חלק ט: tgDownloadImage — תמונה תקינה מהתחבורה המזויפת', !!dlOk && dlOk.body.equals(JPEG) && dlOk.contentType === 'image/jpeg', dlOk ? String(dlOk.contentType) : 'null');
+      imgMode = 'html';
+      const dlBad = await mod.tgDownloadImage('https://ae01.alicdn.com/whatever.jpg');
+      check('חלק ט: tgDownloadImage — תוכן לא־תמונה → null', dlBad === null);
+      imgMode = 'ok';
+
+      // E) בונוס 0 → הפרסום בלי שורת ההפניה
+      mod.cashbackStore.data.settings.referralBonusIls = 0;
+      hotProducts = [
+        { product_id: 100500905, product_title: 'מנורה בלי שורת הפניה', product_detail_url: 'https://www.aliexpress.com/item/100500905.html', target_sale_price: '8.00', target_sale_price_currency: 'USD' }
+      ];
+      calls.length = 0;
+      const rE = await mod.tgPostOneAutoDeal({ manual: true });
+      const txE = sendsTo(calls, '-100222333');
+      check('חלק ט: בונוס 0 — הפרסום בלי שורת חבר מביא חבר', !!rE && rE.posted === 1 && txE.length === 1 && !txE[0].payload.text.includes('חבר מביא חבר'), txE.length ? txE[0].payload.text : JSON.stringify(calls.map(c => c.method)));
+      mod.cashbackStore.data.settings.referralBonusIls = 5;
+    } finally { await close(mod); }
+  }
+  {
+    // מבצע ידני מהבוט: אותו נתיב העלאה, והאבחון מסומן source=manual
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-i2-'));
+    const mod = freshServer(dir, { token: true, groupId: '-100222333', ownerId: '555', aeKeys: true });
+    const calls = [];
+    mod.__setTgTransport(async (method, payload) => {
+      if (method === 'sendPhoto' && typeof payload.photo === 'string') throw Object.assign(new Error('tg_api_error: Bad Request: wrong file identifier'), { code: 'tg_api_error' });
+      calls.push({ method, payload });
+      return { message_id: 42 };
+    });
+    mod.__setImgTransport(async () => ({ contentType: 'image/png', body: Buffer.from([0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A]) }));
+    mod.__setAeTransport(async (url, bodyStr) => {
+      const params = Object.fromEntries(new URLSearchParams(bodyStr));
+      if (params.method === 'aliexpress.affiliate.product.query' && params.product_ids) {
+        const products = [{ product_id: Number(params.product_ids), product_title: 'כותרת ידנית מועשרת', product_detail_url: 'https://www.aliexpress.com/item/' + params.product_ids + '.html', product_main_image_url: 'https://ae01.alicdn.com/manual-i2.png', target_sale_price: '11.11', target_sale_price_currency: 'USD' }];
+        return JSON.stringify({ aliexpress_affiliate_product_query_response: { resp_result: { resp_code: 200, resp_msg: 'success', result: { current_page_no: 1, current_record_count: 1, total_record_count: 1, products: { product: products } } } } });
+      }
+      if (params.method === 'aliexpress.affiliate.link.generate') {
+        const src = String(params.urls || '');
+        const id = (src.match(/(\d{6,})/) || [])[1] || 'x';
+        return JSON.stringify({ aliexpress_affiliate_link_generate_response: { resp_result: { resp_code: 200, result: { promotion_links: { promotion_link: [{ promotion_link: 'https://s.click.aliexpress.com/e/_deal' + id, source_value: src }] } } } } });
+      }
+      return orderListResponse([]);
+    });
+    const base = await listen(mod);
+    try {
+      await webhook(base, { update_id: 1, message: { message_id: 1, date: 1, chat: { id: 555, type: 'private' }, from: { id: 555 }, text: 'https://www.aliexpress.com/item/100500777.html' } });
+      const up = calls.filter(c => c.method === 'sendPhoto' && c.payload.photo_upload && String(c.payload.chat_id) === '-100222333');
+      check('חלק ט: ידני — פורסם כהעלאת קובץ', up.length === 1, JSON.stringify(calls.map(c => c.method)));
+      const r = await get(base, '/cashback/telegram-status?admin=test-admin');
+      check('חלק ט: ידני — אבחון source=manual, postedAs=photo-upload', !!r.json.lastDealDiag && r.json.lastDealDiag.source === 'manual' && r.json.lastDealDiag.postedAs === 'photo-upload' && r.json.lastDealDiag.photoByUpload === 'ok' && r.json.lastDealDiag.imageHost === 'ae01.alicdn.com', JSON.stringify(r.json.lastDealDiag));
+    } finally { await close(mod); }
+  }
+  {
+    // שעות פעילות מההגדרות: ברירות מחדל, שמירה תקינה, דחיית טווח לא תקין
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-i3-'));
+    const mod = freshServer(dir, { token: true, groupId: '-100222333', ownerId: '555' });
+    const base = await listen(mod);
+    try {
+      check('חלק ט: שעות ברירת מחדל 9/21 במצב', mod.tgAutoDealState().startHour === 9 && mod.tgAutoDealState().endHour === 21, JSON.stringify({ s: mod.tgAutoDealState().startHour, e: mod.tgAutoDealState().endHour }));
+      let r = await get(base, '/cashback/telegram-status?admin=test-admin');
+      check('חלק ט: telegram-status — שעות ברירת מחדל', !!r.json.autoDeals && r.json.autoDeals.startHour === 9 && r.json.autoDeals.endHour === 21, JSON.stringify(r.json.autoDeals));
+      const page = await getText(base, '/cashback/setup');
+      check('חלק ט: הכרטיס מכיל טופס שעות עם ברירות המחדל', page.text.includes('/cashback/setup/autodeal-hours') && page.text.includes('name="startHour" min="0" max="23" value="9"') && page.text.includes('name="endHour" min="1" max="24" value="21"') && page.text.includes('24 = חצות'), page.text.slice(page.text.indexOf('מבצעים אוטומטיים'), page.text.indexOf('מבצעים אוטומטיים') + 900));
+      check('חלק ט: הכרטיס מציג את שעות הפעילות', page.text.includes('שעות פעילות: 09:00–21:00'));
+      const savePage = await postForm(base, '/cashback/setup/autodeal-hours', { adminCode: 'test-admin', startHour: '8', endHour: '24' });
+      check('חלק ט: שמירת שעות 8–24 — דף אישור', savePage.status === 200 && savePage.text.includes('שעות הפעילות נשמרו') && savePage.text.includes('24:00'), savePage.text.slice(0, 200));
+      check('חלק ט: השעות נשמרו ב־store', mod.tgAutoDealState().startHour === 8 && mod.tgAutoDealState().endHour === 24 && mod.cashbackStore.data.autoDeals.startHour === 8 && mod.cashbackStore.data.autoDeals.endHour === 24);
+      r = await get(base, '/cashback/telegram-status?admin=test-admin');
+      check('חלק ט: telegram-status — שעות 8/24', !!r.json.autoDeals && r.json.autoDeals.startHour === 8 && r.json.autoDeals.endHour === 24, JSON.stringify(r.json.autoDeals));
+      const page2 = await getText(base, '/cashback/setup');
+      check('חלק ט: הטופס ממולא בשעות החדשות', page2.text.includes('name="startHour" min="0" max="23" value="8"') && page2.text.includes('name="endHour" min="1" max="24" value="24"') && page2.text.includes('שעות פעילות: 08:00–24:00'));
+      const bad1 = await postForm(base, '/cashback/setup/autodeal-hours', { adminCode: 'test-admin', startHour: '22', endHour: '21' });
+      check('חלק ט: התחלה אחרי סיום — נדחה, כלום לא השתנה', bad1.status === 200 && bad1.text.includes('שעות לא תקינות') && mod.tgAutoDealState().startHour === 8 && mod.tgAutoDealState().endHour === 24, bad1.text.slice(0, 160));
+      const bad2 = await postForm(base, '/cashback/setup/autodeal-hours', { adminCode: 'test-admin', startHour: '24', endHour: '24' });
+      check('חלק ט: התחלה 24 — נדחה', bad2.text.includes('שעות לא תקינות') && mod.tgAutoDealState().startHour === 8);
+      const bad3 = await postForm(base, '/cashback/setup/autodeal-hours', { adminCode: 'test-admin', startHour: '8', endHour: '0' });
+      check('חלק ט: סיום 0 — נדחה', bad3.text.includes('שעות לא תקינות') && mod.tgAutoDealState().endHour === 24);
+      const badAdmin = await postForm(base, '/cashback/setup/autodeal-hours', { adminCode: 'wrong', startHour: '7', endHour: '22' });
+      check('חלק ט: קוד שגוי → 403 והשעות לא השתנו', badAdmin.status === 403 && mod.tgAutoDealState().startHour === 8 && mod.tgAutoDealState().endHour === 24);
+      check('חלק ט: setter — טווחים תקינים ופסולים', !!mod.tgAutoDealSetHours(21, 24) && mod.tgAutoDealState().startHour === 21 && mod.tgAutoDealState().endHour === 24 && mod.tgAutoDealSetHours(21, 21) === null && mod.tgAutoDealSetHours(-1, 10) === null && mod.tgAutoDealSetHours(9, 25) === null && mod.tgAutoDealSetHours('x', 'y') === null);
+    } finally { await close(mod); }
+  }
+  {
+    // הטיק מכבד את השעות המוגדרות; הכפתור הידני מפרסם בכל שעה
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-i4-'));
+    const mod = freshServer(dir, { token: true, groupId: '-100222333', ownerId: '555', aeKeys: true });
+    const calls = [];
+    mod.__setTgTransport(fakeTg(calls));
+    let clockTs = Date.UTC(2026, 0, 15, 19, 30, 0); // 21:30 שעון ישראל
+    mod.__setAutoDealNow(() => clockTs);
+    const PRODUCTS = [
+      { product_id: 100500311, product_title: 'מוצר שעות', product_detail_url: 'https://www.aliexpress.com/item/100500311.html', target_sale_price: '6.66', target_sale_price_currency: 'USD' }
+    ];
+    mod.__setAeTransport(async (url, bodyStr) => {
+      const params = Object.fromEntries(new URLSearchParams(bodyStr));
+      if (params.method === 'aliexpress.affiliate.product.query') {
+        return JSON.stringify({ aliexpress_affiliate_product_query_response: { resp_result: { resp_code: 200, resp_msg: 'success', result: { current_page_no: 1, current_record_count: PRODUCTS.length, total_record_count: PRODUCTS.length, products: { product: PRODUCTS } } } } });
+      }
+      if (params.method === 'aliexpress.affiliate.link.generate') {
+        const src = String(params.urls || '');
+        const id = (src.match(/(\d{6,})/) || [])[1] || 'x';
+        return JSON.stringify({ aliexpress_affiliate_link_generate_response: { resp_result: { resp_code: 200, result: { promotion_links: { promotion_link: [{ promotion_link: 'https://s.click.aliexpress.com/e/_deal' + id, source_value: src }] } } } } });
+      }
+      return orderListResponse([]);
+    });
+    const base = await listen(mod);
+    try {
+      let r = await mod.tgAutoDealTick();
+      check('חלק ט: 21:30 עם ברירת מחדל 9–21 — שעות שקטות', !!r && r.skipped === 'quiet_hours' && sendsTo(calls, '-100222333').length === 0, JSON.stringify(r));
+      mod.tgAutoDealSetHours(9, 24);
+      calls.length = 0;
+      r = await mod.tgAutoDealTick();
+      check('חלק ט: 21:30 עם סיום 24 — הטיק מפרסם', !!r && r.posted === 1 && sendsTo(calls, '-100222333').length === 1, JSON.stringify(r));
+      mod.tgAutoDealSetHours(8, 24);
+      mod.cashbackStore.data.autoDeals.posted = [];
+      clockTs = Date.UTC(2026, 0, 16, 5, 0, 0); // 07:00 שעון ישראל, יום חדש
+      r = await mod.tgAutoDealTick();
+      check('חלק ט: 07:00 עם התחלה 8 — שעות שקטות', !!r && r.skipped === 'quiet_hours', JSON.stringify(r));
+      calls.length = 0;
+      const rm = await mod.tgPostOneAutoDeal({ manual: true });
+      check('חלק ט: ידני ב־07:00 — מפרסם בכל זאת (עקיפת בעלים)', !!rm && rm.posted === 1 && sendsTo(calls, '-100222333').length === 1, JSON.stringify(rm));
+    } finally { await close(mod); mod.__setAutoDealNow(null); }
   }
 
   console.log('\nתוצאה: ' + pass + ' עברו, ' + fail + ' נכשלו');
