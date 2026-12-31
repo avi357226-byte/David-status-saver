@@ -69,6 +69,9 @@ function fakeTg(calls) {
 function sendsTo(calls, chatId) {
   return calls.filter(c => c.method === 'sendMessage' && String(c.payload.chat_id) === String(chatId));
 }
+function photosTo(calls, chatId) {
+  return calls.filter(c => c.method === 'sendPhoto' && String(c.payload.chat_id) === String(chatId));
+}
 function orderListResponse(orders) {
   return JSON.stringify({
     aliexpress_affiliate_order_list_response: {
@@ -85,7 +88,7 @@ function orderListResponse(orders) {
     const base = await listen(mod);
     try {
       let r = await get(base, '/health');
-      check('health 1.9.9 + telegramBot not-configured', r.json.version === '1.9.9' && r.json.telegramBot === 'not-configured' && r.json.services.some(s => s.name === 'telegramBot'), JSON.stringify(r.json.version) + '/' + r.json.telegramBot);
+      check('health 1.10.1 + telegramBot not-configured', r.json.version === '1.10.1' && r.json.telegramBot === 'not-configured' && r.json.services.some(s => s.name === 'telegramBot'), JSON.stringify(r.json.version) + '/' + r.json.telegramBot);
       r = await get(base, '/cashback/telegram-status');
       check('telegram-status בלי קוד ניהול → 403', r.status === 403);
       r = await get(base, '/cashback/telegram-status?admin=test-admin');
@@ -421,6 +424,148 @@ function orderListResponse(orders) {
       check('חלק ו: ערך 99 נחתך ל־24', highPage.status === 200 && mod.tgAutoDealState().dailyLimit === 24, 'limit=' + mod.tgAutoDealState().dailyLimit);
       const page24 = await getText(base, '/cashback/setup');
       check('חלק ו: הכרטיס מראה "מתוך 24" אחרי החיתוך', page24.text.includes('פורסמו היום: 0 מתוך 24'));
+    } finally { await close(mod); }
+  }
+
+  // ---------- חלק ז: תמונת מוצר בפרסומי מבצעים (1.10.1) ----------
+  {
+    // יחידה: חילוץ מזהה, נרמול תמונה, חיתוך כיתוב
+    const dirU = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-g0-'));
+    const modU = freshServer(dirU, {});
+    check('חלק ז: חילוץ מזהה מ־/item/<id>.html', modU.aeProductIdFromUrl('https://www.aliexpress.com/item/100500123.html') === '100500123');
+    check('חלק ז: חילוץ מזהה מ־/item/<slug>_<id>.html', modU.aeProductIdFromUrl('https://www.aliexpress.com/item/Wireless-Earbuds_100500456.html') === '100500456');
+    check('חלק ז: חילוץ מזהה מפרמטר productId', modU.aeProductIdFromUrl('https://www.aliexpress.com/item.html?productId=100500789') === '100500789');
+    check('חלק ז: קישור בלי מזהה → ריק', modU.aeProductIdFromUrl('https://s.click.aliexpress.com/e/_abc123') === '');
+    check('חלק ז: נרמול — product_main_image_url', modU.aeNormHotProduct({ product_id: 1, product_title: 'x', product_detail_url: 'https://www.aliexpress.com/item/1.html', product_main_image_url: 'https://ae01.alicdn.com/main.jpg' }).image === 'https://ae01.alicdn.com/main.jpg');
+    check('חלק ז: נרמול — image_url כגיבוי', modU.aeNormHotProduct({ product_id: 1, product_title: 'x', product_detail_url: 'https://www.aliexpress.com/item/1.html', image_url: 'https://ae01.alicdn.com/alt.jpg' }).image === 'https://ae01.alicdn.com/alt.jpg');
+    const longCap = modU.tgDealCaption('כותרת '.repeat(400), '$1.00', 'https://s.click.aliexpress.com/e/_x');
+    check('חלק ז: כיתוב ארוך נחתך ל־1024 ושומר את הקישור', longCap.length <= 1024 && longCap.includes('🛒 לקנייה') && longCap.includes('https://s.click.aliexpress.com/e/_x'), 'len=' + longCap.length);
+  }
+  {
+    // מבצעים אוטומטיים: עם תמונה → sendPhoto; שגיאת sendPhoto → טקסט; בלי תמונה → טקסט
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-g1-'));
+    const mod = freshServer(dir, { token: true, groupId: '-100222333', ownerId: '555', aeKeys: true });
+    const calls = [];
+    let failPhoto = false;
+    mod.__setTgTransport(async (method, payload) => {
+      if (method === 'sendPhoto' && failPhoto) throw Object.assign(new Error('tg_api_error: Bad Request: wrong file identifier'), { code: 'tg_api_error' });
+      calls.push({ method, payload });
+      return { message_id: 42 };
+    });
+    let hotProducts = [];
+    mod.__setAeTransport(async (url, bodyStr) => {
+      const params = Object.fromEntries(new URLSearchParams(bodyStr));
+      if (params.method === 'aliexpress.affiliate.product.query') {
+        return JSON.stringify({ aliexpress_affiliate_product_query_response: { resp_result: { resp_code: 200, resp_msg: 'success', result: { current_page_no: 1, current_record_count: hotProducts.length, total_record_count: hotProducts.length, products: { product: hotProducts } } } } });
+      }
+      if (params.method === 'aliexpress.affiliate.link.generate') {
+        const src = String(params.urls || '');
+        const id = (src.match(/(\d{6,})/) || [])[1] || 'x';
+        return JSON.stringify({ aliexpress_affiliate_link_generate_response: { resp_result: { resp_code: 200, result: { promotion_links: { promotion_link: [{ promotion_link: 'https://s.click.aliexpress.com/e/_deal' + id, source_value: src }] } } } } });
+      }
+      return orderListResponse([]);
+    });
+    const base = await listen(mod);
+    try {
+      // 1) מוצר עם תמונה → sendPhoto עם הכיתוב והכפתור
+      hotProducts = [
+        { product_id: 100500111, product_title: 'אוזניות עם תמונה', product_detail_url: 'https://www.aliexpress.com/item/100500111.html', product_main_image_url: 'https://ae01.alicdn.com/img-headphones.jpg', target_sale_price: '15.99', target_sale_price_currency: 'USD' }
+      ];
+      calls.length = 0;
+      const r1 = await mod.tgPostOneAutoDeal({ manual: true });
+      const ph1 = photosTo(calls, '-100222333');
+      check('חלק ז: מבצע אוטומטי עם תמונה — sendPhoto לקבוצה', !!r1 && r1.posted === 1 && ph1.length === 1, JSON.stringify(r1) + ' / ' + JSON.stringify(calls));
+      check('חלק ז: מבצע אוטומטי עם תמונה — בלי sendMessage לקבוצה', sendsTo(calls, '-100222333').length === 0, JSON.stringify(calls));
+      if (ph1.length) {
+        const pl = ph1[0].payload;
+        check('חלק ז: sendPhoto — כתובת התמונה מה־API', pl.photo === 'https://ae01.alicdn.com/img-headphones.jpg', JSON.stringify(pl.photo));
+        check('חלק ז: כיתוב — כותרת ומחיר', typeof pl.caption === 'string' && pl.caption.includes('אוזניות עם תמונה') && pl.caption.includes('$15.99') && pl.caption.length <= 1024, pl.caption);
+        const btn = pl.reply_markup && pl.reply_markup.inline_keyboard && pl.reply_markup.inline_keyboard[0] && pl.reply_markup.inline_keyboard[0][0];
+        check('חלק ז: כיתוב — כפתור עם קישור השותפים', !!btn && btn.url === 'https://s.click.aliexpress.com/e/_deal100500111', JSON.stringify(pl.reply_markup));
+      }
+
+      // 2) sendPhoto נכשל → נפילה להודעת טקסט מלאה, המבצע לא הולך לאיבוד
+      hotProducts = [
+        { product_id: 100500222, product_title: 'מטען עם תמונה שבורה', product_detail_url: 'https://www.aliexpress.com/item/100500222.html', product_main_image_url: 'https://ae01.alicdn.com/broken.jpg', target_sale_price: '9.49', target_sale_price_currency: 'USD' }
+      ];
+      failPhoto = true;
+      calls.length = 0;
+      const r2 = await mod.tgPostOneAutoDeal({ manual: true });
+      failPhoto = false;
+      const fb = sendsTo(calls, '-100222333');
+      check('חלק ז: שגיאת sendPhoto — נפילה לטקסט והמבצע פורסם', !!r2 && r2.posted === 1 && photosTo(calls, '-100222333').length === 0 && fb.length === 1 && fb[0].payload.text.includes('מטען עם תמונה שבורה') && fb[0].payload.text.includes('$9.49'), JSON.stringify(r2) + ' / ' + JSON.stringify(calls));
+
+      // 3) מוצר בלי תמונה → הודעת טקסט רגילה
+      hotProducts = [
+        { product_id: 100500333, product_title: 'שעון בלי תמונה', product_detail_url: 'https://www.aliexpress.com/item/100500333.html', target_sale_price: '21.30', target_sale_price_currency: 'USD' }
+      ];
+      calls.length = 0;
+      const r3 = await mod.tgPostOneAutoDeal({ manual: true });
+      const tx = sendsTo(calls, '-100222333');
+      check('חלק ז: בלי תמונה — sendMessage רגיל', !!r3 && r3.posted === 1 && photosTo(calls, '-100222333').length === 0 && tx.length === 1 && tx[0].payload.text.includes('שעון בלי תמונה'), JSON.stringify(r3) + ' / ' + JSON.stringify(calls));
+    } finally { await close(mod); }
+  }
+  {
+    // מבצע ידני מהבוט: העשרה לפי מזהה מוצר, שורות הבעלים מנצחות, כשל בהעשרה → התנהגות ישנה
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-g2-'));
+    const mod = freshServer(dir, { token: true, groupId: '-100222333', ownerId: '555', aeKeys: true });
+    const calls = [];
+    mod.__setTgTransport(fakeTg(calls));
+    const idQueries = [];
+    let enrichMode = 'ok'; // ok | empty | boom
+    mod.__setAeTransport(async (url, bodyStr) => {
+      const params = Object.fromEntries(new URLSearchParams(bodyStr));
+      if (params.method === 'aliexpress.affiliate.product.query' && params.product_ids) {
+        idQueries.push(params);
+        if (enrichMode === 'boom') throw new Error('network down');
+        const products = enrichMode === 'ok'
+          ? [{ product_id: Number(params.product_ids), product_title: 'כותרת מה־API', product_detail_url: 'https://www.aliexpress.com/item/' + params.product_ids + '.html', product_main_image_url: 'https://ae01.alicdn.com/enriched.jpg', target_sale_price: '7.77', target_sale_price_currency: 'USD' }]
+          : [];
+        return JSON.stringify({ aliexpress_affiliate_product_query_response: { resp_result: { resp_code: 200, resp_msg: 'success', result: { current_page_no: 1, current_record_count: products.length, total_record_count: products.length, products: { product: products } } } } });
+      }
+      if (params.method === 'aliexpress.affiliate.link.generate') {
+        const src = String(params.urls || '');
+        const id = (src.match(/(\d{6,})/) || [])[1] || 'x';
+        return JSON.stringify({ aliexpress_affiliate_link_generate_response: { resp_result: { resp_code: 200, result: { promotion_links: { promotion_link: [{ promotion_link: 'https://s.click.aliexpress.com/e/_deal' + id, source_value: src }] } } } } });
+      }
+      return orderListResponse([]);
+    });
+    const base = await listen(mod);
+    try {
+      // 1) קישור בלבד מהבעלים → שאילתת העשרה לפי מזהה + פרסום עם תמונה וכותרת/מחיר מה־API
+      calls.length = 0; idQueries.length = 0;
+      await webhook(base, { update_id: 1, message: { message_id: 1, date: 1, chat: { id: 555, type: 'private' }, from: { id: 555 }, text: 'https://www.aliexpress.com/item/100500999.html' } });
+      const ph = photosTo(calls, '-100222333');
+      check('חלק ז: ידני — נשלחה שאילתת העשרה עם product_ids', idQueries.length === 1 && idQueries[0].product_ids === '100500999', JSON.stringify(idQueries));
+      check('חלק ז: ידני — פורסם עם תמונה', ph.length === 1 && ph[0].payload.photo === 'https://ae01.alicdn.com/enriched.jpg', JSON.stringify(calls));
+      if (ph.length) {
+        check('חלק ז: ידני — כיתוב עם כותרת ומחיר מה־API', ph[0].payload.caption.includes('כותרת מה־API') && ph[0].payload.caption.includes('$7.77'), ph[0].payload.caption);
+        const btn = ph[0].payload.reply_markup && ph[0].payload.reply_markup.inline_keyboard[0][0];
+        check('חלק ז: ידני — כפתור עם קישור השותפים', !!btn && btn.url === 'https://s.click.aliexpress.com/e/_deal100500999', JSON.stringify(ph[0].payload.reply_markup));
+      }
+      check('חלק ז: ידני — אישור "פורסם ✓" לבעלים', sendsTo(calls, '555').some(c => c.payload.text.includes('פורסם ✓')));
+
+      // 2) הבעלים כתב כותרת ומחיר משלו → הם מנצחים, התמונה עדיין מההעשרה
+      calls.length = 0;
+      await webhook(base, { update_id: 2, message: { message_id: 2, date: 2, chat: { id: 555, type: 'private' }, from: { id: 555 }, text: 'הכותרת שלי\n$3.33\nhttps://www.aliexpress.com/item/100500888.html' } });
+      const ph2 = photosTo(calls, '-100222333');
+      check('חלק ז: ידני — שורות הבעלים מנצחות בכיתוב', ph2.length === 1 && ph2[0].payload.caption.includes('הכותרת שלי') && ph2[0].payload.caption.includes('$3.33') && !ph2[0].payload.caption.includes('כותרת מה־API') && !ph2[0].payload.caption.includes('$7.77'), ph2.length ? ph2[0].payload.caption : JSON.stringify(calls));
+
+      // 3) ההעשרה מחזירה ריק → התנהגות ישנה: הודעת טקסט עם הקישור המומר
+      enrichMode = 'empty';
+      calls.length = 0;
+      await webhook(base, { update_id: 3, message: { message_id: 3, date: 3, chat: { id: 555, type: 'private' }, from: { id: 555 }, text: 'https://www.aliexpress.com/item/100500777.html' } });
+      const tx3 = sendsTo(calls, '-100222333');
+      check('חלק ז: העשרה ריקה — טקסט רגיל בלי תמונה', photosTo(calls, '-100222333').length === 0 && tx3.length === 1 && tx3[0].payload.text.includes('https://s.click.aliexpress.com/e/_deal100500777'), JSON.stringify(calls));
+
+      // 4) ההעשרה קורסת (חריגת רשת) → עדיין התנהגות ישנה, אין קריסה
+      enrichMode = 'boom';
+      calls.length = 0;
+      await webhook(base, { update_id: 4, message: { message_id: 4, date: 4, chat: { id: 555, type: 'private' }, from: { id: 555 }, text: 'https://www.aliexpress.com/item/100500666.html' } });
+      const tx4 = sendsTo(calls, '-100222333');
+      check('חלק ז: העשרה קורסת — טקסט רגיל בלי תמונה', photosTo(calls, '-100222333').length === 0 && tx4.length === 1 && tx4[0].payload.text.includes('https://s.click.aliexpress.com/e/_deal100500666'), JSON.stringify(calls));
+      check('חלק ז: aeFetchProductInfo מחזיר null בכשל', (await mod.aeFetchProductInfo('100500666')) === null);
+      enrichMode = 'ok';
     } finally { await close(mod); }
   }
 

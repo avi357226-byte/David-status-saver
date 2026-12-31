@@ -100,7 +100,7 @@ const gabaiStore = new JsonStore(path.join(DATA_DIR, 'gabai'),
 const guardStore = new JsonStore(path.join(DATA_DIR, 'guard'),
   { users: [], alerts: [] }, []);
 const cashbackStore = new JsonStore(path.join(DATA_DIR, 'cashback'),
-  { users: [], credits: [], withdrawals: [], settings: { cashbackPercent: 50, affiliateLink: '', trackingParam: 'af' }, nextCode: 1001, aeOrders: [], aeUnmatched: [], aeSync: { lastSync: 0, lastResult: null } }, []);
+  { users: [], credits: [], withdrawals: [], bonuses: [], settings: { cashbackPercent: 50, affiliateLink: '', trackingParam: 'af', referralBonusIls: 5 }, nextCode: 1001, aeOrders: [], aeUnmatched: [], aeSync: { lastSync: 0, lastResult: null } }, []);
 
 // ---------- עזרים משותפים ----------
 const now = () => Date.now();
@@ -2997,6 +2997,13 @@ async function handleGuard(req, res, url) {
 // כגיבוי כשמשתנה הסביבה ריק.
 // חדש ב־1.9.2: דף הגדרות פשוט בלי JavaScript (GET /cashback/setup +
 // POST /cashback/setup/save) — כי בדפדפן של דוד כפתורי דף הניהול לא הגיבו.
+// חדש ב־1.10.0: "חבר מביא חבר" — בהרשמה אפשר לצרף קוד מפנה (ref או
+// referredBy בגוף הבקשה); כשהמופנה מקבל את זיכוי הקנייה הראשון שלו אי־פעם
+// (מסנכרון ה־API או מייבוא CSV — שניהם עוברים דרך cbAddCredit), המפנה
+// מקבל בונוס קבוע בשקלים (settings.referralBonusIls, ברירת מחדל ₪5,
+// ניתן לשינוי מדף ההגדרות; 0 = התוכנית כבויה). הבונוס נרשם בפנקס נפרד
+// (bonuses, מטבע ILS) וזמין מיד; נשמר על המופנה ששולם
+// (referralBonusPaidFor) כדי שלא ישולם פעמיים.
 // חדש ב־1.9.1: קישור השותפים של דוד + שם פרמטר המעקב נשמרים בהגדרות השרת
 // (דוד מגדיר אותם בדף הניהול), והאפליקציות מושכות אותם מ־GET /cashback/config —
 // כך כל משתמש מקבל את הקישור, לא רק המכשיר שבו דוד הדביק אותו מקומית.
@@ -3011,13 +3018,15 @@ function cbSettings() {
   if (typeof s.cashbackPercent !== 'number') s.cashbackPercent = 50;
   if (typeof s.affiliateLink !== 'string') s.affiliateLink = '';
   if (typeof s.trackingParam !== 'string' || !s.trackingParam.trim()) s.trackingParam = 'af';
+  if (typeof s.referralBonusIls !== 'number' || isNaN(s.referralBonusIls)) s.referralBonusIls = 5;
   return s;
 }
-// מה שהאפליקציה רשאית לראות: קישור השותפים (או null אם דוד עוד לא הגדיר) + שם הפרמטר.
+// מה שהאפליקציה רשאית לראות: קישור השותפים (או null אם דוד עוד לא הגדיר) + שם הפרמטר
+// + בונוס "חבר מביא חבר" בשקלים והאם התוכנית פעילה (1.10.0).
 function cbPublicConfig() {
   const s = cbSettings();
   const link = String(s.affiliateLink || '').trim();
-  return { affiliateLink: link ? link : null, trackingParam: s.trackingParam };
+  return { affiliateLink: link ? link : null, trackingParam: s.trackingParam, referralBonusIls: s.referralBonusIls, referralEnabled: s.referralBonusIls > 0 };
 }
 function cbRound(n) { return Math.round((Number(n) || 0) * 100) / 100; }
 function cbUserByPhone(phone) { return cbUsers().find(u => u.phone === phone) || null; }
@@ -3056,7 +3065,64 @@ function cbBalances(code) {
   }
   return { pending: cbRound(pending), available: cbRound(availCredits - reserved - paid), paidTotal: cbRound(paid) };
 }
-function publicCbUser(u) { return { code: u.code, name: u.name, phone: u.phone, createdAt: u.createdAt }; }
+// ---------- "חבר מביא חבר" (חדש ב־1.10.0) ----------
+// פנקס הבונוסים: רשומה לכל בונוס ששולם למפנה, במטבע שקלים (ILS) — נפרד
+// לגמרי מזיכויי הקניות בדולרים, כדי שהיתרות לא יתערבבו.
+function cbBonuses() { if (!Array.isArray(cashbackStore.data.bonuses)) cashbackStore.data.bonuses = []; return cashbackStore.data.bonuses; }
+// סיכום ההפניות של משתמש: כמה קיבל בבונוסים (₪), כמה חברים הביא שנרשמו,
+// וכמה בונוסים כבר שולמו לו.
+function cbReferralInfo(code) {
+  let bonusIls = 0, referralPaidCount = 0;
+  for (const b of cbBonuses()) {
+    if (b.userCode === code) { bonusIls += Number(b.amount) || 0; referralPaidCount++; }
+  }
+  let referralCount = 0;
+  for (const u of cbUsers()) if (u.referredBy === code) referralCount++;
+  return { bonusIls: cbRound(bonusIls), referralCount, referralPaidCount };
+}
+// פותר קוד מפנה מהרשמה: הקוד חייב להיות של משתמש קיים, לא של הנרשם עצמו
+// (לא אותו קוד ולא אותו טלפון). קוד לא תקין/עצמי → null, וההרשמה ממשיכה
+// כרגיל בלי מפנה (אף פעם לא נכשלת בגלל קוד מפנה).
+function cbResolveReferrer(rawRef, selfUser) {
+  if (rawRef === undefined || rawRef === null || String(rawRef).trim() === '') return null;
+  const referrer = cbUserByCode(rawRef);
+  if (!referrer) return null;
+  if (referrer.code === selfUser.code) return null;
+  if (referrer.phone === selfUser.phone) return null;
+  return referrer.code;
+}
+// טריגר הבונוס: נקרא בדיוק כשהמשתמש מקבל את זיכוי הקנייה הראשון שלו
+// אי־פעם. אם יש לו מפנה והתוכנית פעילה (בונוס > 0) — המפנה מקבל את
+// הבונוס פעם אחת; על המופנה נשמר referralBonusPaidFor כדי שלא ישולם
+// שוב לעולם. אם התוכנית כבויה באותו רגע — לא משולם, והרגע עבר (ההערכה
+// קורית רק בזיכוי הראשון).
+function cbReferralOnFirstCredit(u) {
+  if (!u || u.referralBonusPaidFor) return false;
+  if (!u.referredBy) return false;
+  const bonus = cbSettings().referralBonusIls;
+  if (!(bonus > 0)) return false;
+  const referrer = cbUserByCode(u.referredBy);
+  if (!referrer || referrer.code === u.code) return false;
+  u.referralBonusPaidFor = referrer.code;
+  cbBonuses().push({ id: uid(), type: 'referral_bonus', userCode: referrer.code, referredCode: u.code, amount: bonus, currency: 'ILS', createdAt: now() });
+  return true;
+}
+// נקודת היצירה המשותפת של זיכויי קנייה: גם סנכרון ה־API וגם ייבוא ה־CSV
+// יוצרים זיכויים רק דרכה, כדי שטריגר הבונוס יחול על שניהם. שומרת אם
+// הזיכוי הזה הוא הראשון אי־פעם של המשתמש, ואם כן — מפעילה את הטריגר.
+function cbAddCredit(entry) {
+  const isFirst = !cbCredits().some(c => c.userCode === entry.userCode);
+  cbCredits().push(entry);
+  if (isFirst) {
+    const u = cbUserByCode(entry.userCode);
+    if (u) cbReferralOnFirstCredit(u);
+  }
+  return entry;
+}
+function publicCbUser(u) {
+  const ref = cbReferralInfo(u.code);
+  return { code: u.code, name: u.name, phone: u.phone, createdAt: u.createdAt, referredBy: u.referredBy || null, bonusIls: ref.bonusIls, referralCount: ref.referralCount, referralPaidCount: ref.referralPaidCount };
+}
 // מפרק CSV פשוט (תומך במירכאות ובפסיקים בתוך שדות)
 function cbParseCsv(text) {
   const rows = [];
@@ -3106,7 +3172,7 @@ function cbImportCsv(text, percent) {
     const u = code ? cbUserByCode(code) : null;
     if (!u || isNaN(commission) || commission <= 0) { skipped++; continue; }
     const creditAmount = cbRound(commission * pct / 100);
-    cbCredits().push({ id: uid(), userCode: u.code, orderAmount: isNaN(amount) ? 0 : amount, commission, creditAmount, status: 'pending', source: 'csv', createdAt: now() });
+    cbAddCredit({ id: uid(), userCode: u.code, orderAmount: isNaN(amount) ? 0 : amount, commission, creditAmount, status: 'pending', source: 'csv', createdAt: now() });
     credited++; totalCommission += commission; totalCredit += creditAmount;
     details.push({ code: u.code, commission, creditAmount });
   }
@@ -3341,7 +3407,7 @@ async function aeSyncOrders() {
       }
       if (!rec) {
         const cr = { id: uid(), userCode: code, orderAmount: o.paidAmount, commission: o.commission, creditAmount: cbRound(o.commission * pct / 100), status: o.state === 'completed' ? 'available' : 'pending', source: 'api', orderId: o.orderId, createdAt: now() };
-        cbCredits().push(cr);
+        cbAddCredit(cr);
         records.push({ orderId: o.orderId, userCode: code, creditId: cr.id, commission: o.commission, state: o.state, statusRaw: o.statusRaw, updatedAt: now() });
         summary.credited++;
         summary.creditedAmount += cr.creditAmount;
@@ -3549,6 +3615,9 @@ async function tgCall(method, payload) {
 function tgSend(chatId, text, extra) {
   return tgCall('sendMessage', Object.assign({ chat_id: chatId, text, parse_mode: 'HTML' }, extra || {}));
 }
+function tgSendPhoto(chatId, photo, caption, extra) {
+  return tgCall('sendPhoto', Object.assign({ chat_id: chatId, photo, caption, parse_mode: 'HTML' }, extra || {}));
+}
 // מצרף פרמטר תת־מעקב (af=CB-xxxx) לקישור, כמו שהאפליקציה עושה.
 function tgAppendSub(link, sub) {
   if (!link || !sub) return link;
@@ -3576,14 +3645,36 @@ function tgDealText(title, price, link) {
   lines.push('🛒 לקנייה: ' + tgEsc(link));
   return lines.join('\n');
 }
+// כיתוב לתמונה (sendPhoto) — אותו טקסט מבצע בדיוק, אבל כיתובי טלגרם
+// מוגבלים ל־1024 תווים. מקצרים את הכותרת הגולמית (לפני ה־escape) עד
+// שהטקסט נכנס, כדי לא לחתוך תג HTML או ישות באמצע. הטקסטים שלנו קצרים
+// בהרבה מהמגבלה — זה רק שומר סף.
+function tgDealCaption(title, price, link) {
+  let t = String(title || '');
+  let text = tgDealText(t, price, link);
+  while (text.length > 1024 && t.length > 0) {
+    t = t.slice(0, Math.max(0, t.length - (text.length - 1024)));
+    text = tgDealText(t, price, link);
+  }
+  return text;
+}
 async function tgPostDeal(opts) {
   if (!tgTokenSet()) { const e = new Error('tg_not_configured'); e.code = 'tg_not_configured'; throw e; }
   const groupId = tgGroupId();
   if (!groupId) { const e = new Error('tg_no_group'); e.code = 'tg_no_group'; throw e; }
   const link = await tgTrackedDealLink(String(opts.url || '').trim(), opts.sub || '');
-  await tgSend(groupId, tgDealText(opts.title, opts.price, link), {
-    reply_markup: { inline_keyboard: [[{ text: '🛒 לקנייה', url: link }]] }
-  });
+  const markup = { reply_markup: { inline_keyboard: [[{ text: '🛒 לקנייה', url: link }]] } };
+  // 1.10.1: כשיש תמונת מוצר — מפרסמים אותה עם הטקסט ככיתוב (sendPhoto).
+  // אם אין תמונה או שהשליחה נכשלת (כתובת שבורה, טלגרם דוחה) — נופלים
+  // להודעת טקסט רגילה, כדי לא לאבד את המבצע בגלל תמונה.
+  const image = String(opts.image || '').trim();
+  if (image) {
+    try {
+      await tgSendPhoto(groupId, image, tgDealCaption(opts.title, opts.price, link), markup);
+      return link;
+    } catch (e) { /* נופלים לטקסט — המבצע לא הולך לאיבוד */ }
+  }
+  await tgSend(groupId, tgDealText(opts.title, opts.price, link), markup);
   return link;
 }
 // התראה פרטית לדוד בלבד. מחזיר true/false, אף פעם לא זורק.
@@ -3621,6 +3712,29 @@ function tgErrorHe(e) {
   if (code === 'tg_no_group') return 'לא ידוע מזהה הקבוצה — הוסף את הבוט לקבוצה ושלח בה הודעה, או הגדר TELEGRAM_GROUP_ID ב־Render.';
   if (code === 'tg_no_owner') return 'לא ידוע המזהה שלך — שלח לבוט /start בצ\'אט פרטי, או הגדר TELEGRAM_OWNER_ID ב־Render.';
   return 'טלגרם החזיר שגיאה: ' + String((e && e.message) || 'unknown').slice(0, 200);
+}
+// חילוץ מזהה מוצר מכתובת AliExpress: ‎/item/<id>.html או
+// ‎/item/<slug>_<id>.html, או פרמטר productId/itemId. ריק אם אין מזהה.
+function aeProductIdFromUrl(u) {
+  const s = String(u || '');
+  let m = s.match(/\/item\/(?:[^/?#]*?[_-])?(\d{6,})\.html/i);
+  if (m) return m[1];
+  m = s.match(/[?&](?:productId|itemId)=(\d{6,})/i);
+  return m ? m[1] : '';
+}
+// העשרת מבצע ידני (1.10.1): שואלים את ה־API על המוצר לפי המזהה ומחזירים
+// { title, priceText, image } מנורמל (אותו מנרמל של המוצרים החמים), או
+// null בכל כשל/חוסר — הקורא ממשיך בהתנהגות הרגילה בלי העשרה.
+async function aeFetchProductInfo(productId) {
+  if (!aeConfigured() || !productId) return null;
+  try {
+    const resp = await aeCall('aliexpress.affiliate.product.query', {
+      product_ids: String(productId), page_no: 1, page_size: 1,
+      target_currency: 'USD', target_language: 'EN'
+    });
+    const list = aeExtractProductArray(resp).map(aeNormHotProduct).filter(p => p.id);
+    return list[0] || null;
+  } catch (e) { return null; }
 }
 // טיפול בעדכון אחד מה־webhook. מזהי צ'אט/משתמש מאומתים מול המוגדר לפני
 // כל פעולה; עדכונים מזרים לא מוכרים מתעלמים בשקט.
@@ -3664,7 +3778,19 @@ async function tgHandleUpdate(upd) {
   const productUrl = urlMatch[0];
   const rest = text.replace(productUrl, '');
   const lines = rest.split('\n').map(s => s.trim()).filter(Boolean);
-  const link = await tgPostDeal({ url: productUrl, title: lines[0] || '', price: lines[1] || '' });
+  let dealTitle = lines[0] || '';
+  let dealPrice = lines[1] || '';
+  let dealImage = '';
+  // העשרה (1.10.1): אם בקישור יש מזהה מוצר — מנסים למשוך מה־API כותרת,
+  // מחיר ותמונה. שורות שהבעלים כתב בעצמו תמיד מנצחות; ההעשרה רק ממלאת
+  // חסרים ומוסיפה תמונה. כל כשל — ממשיכים כרגיל, בלי העשרה.
+  const info = await aeFetchProductInfo(aeProductIdFromUrl(productUrl));
+  if (info) {
+    if (!dealTitle) dealTitle = info.title;
+    if (!dealPrice) dealPrice = info.priceText;
+    dealImage = info.image || '';
+  }
+  const link = await tgPostDeal({ url: productUrl, title: dealTitle, price: dealPrice, image: dealImage });
   if (tgTokenSet()) await tgSend(chat.id, 'פורסם ✓\n' + tgEsc(link));
 }
 // POST /telegram/webhook — תמיד עונים 200 כדי שטלגרם לא ינסה שוב ושוב.
@@ -3741,7 +3867,9 @@ function aeNormHotProduct(p) {
     // מעדיפים את כתובת המוצר הרגילה כדי שנתיב ההמרה הרגיל (link.generate)
     // יעבוד עליה; אם חסרה — נופלים לקישור הקידום שה־API כבר החזיר.
     url: String(p.product_detail_url || p.promotion_link || '').trim(),
-    priceText: price ? (cur === 'USD' ? '$' + price : price + ' ' + cur) : ''
+    priceText: price ? (cur === 'USD' ? '$' + price : price + ' ' + cur) : '',
+    // 1.10.1: תמונת המוצר הראשית — לפרסום עם תמונה בטלגרם (sendPhoto)
+    image: String(p.product_main_image_url || p.image_url || '').trim()
   };
 }
 async function aeFetchHotProducts() {
@@ -3779,7 +3907,7 @@ async function tgPostOneAutoDeal(opts) {
     }
     let link;
     try {
-      link = await tgPostDeal({ url: cand.url, title: cand.title, price: cand.priceText });
+      link = await tgPostDeal({ url: cand.url, title: cand.title, price: cand.priceText, image: cand.image });
     } catch (e) {
       // 429 של טלגרם: עוצרים כאן. המוצר לא מסומן כפורסם, והטיק הבא ינסה שוב.
       if (/429|too many requests/i.test(String((e && e.message) || ''))) return { posted: 0, error: 'tg_rate_limited', poolSize: products.length };
@@ -3895,7 +4023,8 @@ td,th{border:1px solid #444;padding:6px 8px;text-align:right}
 <h2>הגדרות</h2>
 <label>אחוז החזר למשתמש מהעמלה: <input type="number" id="pct" min="0" max="100" step="1" size="5"> %</label><br>
 <label>קישור שותפים לדוגמה (מ־AliExpress Portals):<br><input type="text" id="affLink" size="70" dir="ltr" style="width:98%"></label><br>
-<label>שם פרמטר מעקב: <input type="text" id="trackParam" size="12" dir="ltr"> (ברירת מחדל af)</label>
+<label>שם פרמטר מעקב: <input type="text" id="trackParam" size="12" dir="ltr"> (ברירת מחדל af)</label><br>
+<label>בונוס חבר מביא חבר: <input type="number" id="refBonus" min="0" max="100" step="1" size="5"> ₪ (משולם למפנה כשהחבר עושה קנייה ראשונה; 0 = כבוי)</label>
 <p>הקישור והפרמטר נשמרים בשרת, וכל האפליקציות מושכות אותם לבד — כך החנות פתוחה אצל כל המשתמשים, לא רק בטלפון שלך.</p>
 <button onclick="saveSettings()">שמור הגדרות</button>
 <div id="settingsMsg" class="msg"></div>
@@ -3941,21 +4070,22 @@ async function loadData(){
     document.getElementById('pct').value = d.settings.cashbackPercent;
     document.getElementById('affLink').value = d.settings.affiliateLink || '';
     document.getElementById('trackParam').value = d.settings.trackingParam || 'af';
-    let h = '<table><tr><th>קוד</th><th>שם</th><th>טלפון</th><th>ממתין</th><th>זמין</th><th>שולם</th></tr>';
-    d.users.forEach(function(u){ h += '<tr><td>' + u.code + '</td><td>' + u.name + '</td><td>' + u.phone + '</td><td>' + fmt(u.balances.pending) + '</td><td>' + fmt(u.balances.available) + '</td><td>' + fmt(u.balances.paidTotal) + '</td></tr>'; });
+    document.getElementById('refBonus').value = (d.settings.referralBonusIls != null ? d.settings.referralBonusIls : 5);
+    let h = '<table><tr><th>קוד</th><th>שם</th><th>טלפון</th><th>ממתין</th><th>זמין</th><th>שולם</th><th>בונוס (₪)</th><th>הופנה ע״י</th></tr>';
+    d.users.forEach(function(u){ h += '<tr><td>' + u.code + '</td><td>' + u.name + '</td><td>' + u.phone + '</td><td>' + fmt(u.balances.pending) + '</td><td>' + fmt(u.balances.available) + '</td><td>' + fmt(u.balances.paidTotal) + '</td><td>' + fmt(u.bonusIls || 0) + '</td><td>' + (u.referredBy || '') + '</td></tr>'; });
     document.getElementById('users').innerHTML = h + '</table>';
     let pc = '<table><tr><th>קוד</th><th>שם</th><th>קנייה</th><th>עמלה</th><th>זיכוי</th></tr>';
     d.pendingCredits.forEach(function(c){ pc += '<tr><td>' + c.userCode + '</td><td>' + (c.userName || '') + '</td><td>' + fmt(c.orderAmount) + '</td><td>' + fmt(c.commission) + '</td><td>' + fmt(c.creditAmount) + '</td></tr>'; });
     document.getElementById('pendingCredits').innerHTML = d.pendingCredits.length ? pc + '</table>' : 'אין זיכויים ממתינים.';
-    let w = '<table><tr><th>קוד</th><th>שם</th><th>טלפון</th><th>סכום</th><th>אמצעי</th><th></th></tr>';
-    d.pendingWithdrawals.forEach(function(x){ w += '<tr><td>' + x.userCode + '</td><td>' + (x.userName || '') + '</td><td>' + (x.userPhone || '') + '</td><td>' + fmt(x.amount) + '</td><td>' + x.method + '</td><td><button onclick="pay(\'' + x.id + '\')">סמן שולם</button></td></tr>'; });
+    let w = '<table><tr><th>קוד</th><th>שם</th><th>טלפון</th><th>סכום ($)</th><th>בונוס (₪)</th><th>אמצעי</th><th></th></tr>';
+    d.pendingWithdrawals.forEach(function(x){ w += '<tr><td>' + x.userCode + '</td><td>' + (x.userName || '') + '</td><td>' + (x.userPhone || '') + '</td><td>' + fmt(x.amount) + '</td><td>' + fmt(x.userBonusIls || 0) + '</td><td>' + x.method + '</td><td><button onclick="pay(\'' + x.id + '\')">סמן שולם</button></td></tr>'; });
     document.getElementById('withdrawals').innerHTML = d.pendingWithdrawals.length ? w + '</table>' : 'אין בקשות משיכה ממתינות.';
   } catch (e) { msg.innerHTML = '<span class="err">' + e.message + '</span>'; }
 }
 async function saveSettings(){
   const out = document.getElementById('settingsMsg');
   try {
-    const r = await api('POST', '/cashback/admin/settings', { percent: Number(document.getElementById('pct').value), affiliateLink: document.getElementById('affLink').value.trim(), trackingParam: document.getElementById('trackParam').value.trim() || 'af' });
+    const r = await api('POST', '/cashback/admin/settings', { percent: Number(document.getElementById('pct').value), affiliateLink: document.getElementById('affLink').value.trim(), trackingParam: document.getElementById('trackParam').value.trim() || 'af', referralBonusIls: Number(document.getElementById('refBonus').value) });
     document.getElementById('affLink').value = r.settings.affiliateLink || '';
     document.getElementById('trackParam').value = r.settings.trackingParam || 'af';
     out.textContent = 'נשמר ✓ — האפליקציות ימשכו את הקישור מהשרת.';
@@ -4040,6 +4170,12 @@ button{font-size:18px;background:#2E7D32;color:#F5F5F5;border:none;cursor:pointe
 <label>אחוז החזר למשתמש מהעמלה (0–100):
 <input type="number" name="percent" min="0" max="100" step="1" value="${cbEscapeHtml(s.cashbackPercent)}">
 </label>
+<label>בונוס חבר מביא חבר (₪):
+<input type="number" name="referralBonus" min="0" max="100" step="1" value="${cbEscapeHtml(s.referralBonusIls)}">
+</label>
+<p class="small">הבונוס משולם פעם אחת למי שהביא חבר, כשהחבר עושה את הקנייה
+הראשונה שלו. 0 = התוכנית כבויה. (כדי לכבות באמת צריך לכתוב 0 — שדה ריק
+לא משנה כלום.)</p>
 <button type="submit">שמור הגדרות</button>
 </form>
 </div>
@@ -4238,6 +4374,7 @@ a{color:#FFD54F}
 <div class="card">
 <p>קישור השותפים שנשמר:<br><span dir="ltr">${link ? cbEscapeHtml(link) : '(עדיין לא הוגדר קישור)'}</span></p>
 <p>אחוז החזר למשתמש: ${cbEscapeHtml(s.cashbackPercent)}%</p>
+<p>בונוס חבר מביא חבר: ₪${cbEscapeHtml(s.referralBonusIls)}${s.referralBonusIls > 0 ? '' : ' (התוכנית כבויה)'}</p>
 <p>שם פרמטר מעקב: <span dir="ltr">${cbEscapeHtml(s.trackingParam)}</span></p>
 </div>
 <p><a href="/cashback/setup">חזרה לטופס ההגדרות</a></p>
@@ -4328,6 +4465,17 @@ async function handleCashback(req, res, url) {
           return res.end(cbSetupErrorHtml('אחוז לא תקין', 'אחוז ההחזר צריך להיות מספר בין 0 ל־100. ההגדרות לא השתנו.'));
         }
         s.cashbackPercent = pct;
+      }
+      // בונוס "חבר מביא חבר" (1.10.0): שדה לא ריק מתעדכן (גם 0 — כיבוי
+      // התוכנית), שדה ריק לא משנה את השמור, כמו שאר השדות בטופס.
+      const refRaw = String(form.referralBonus || '').trim();
+      if (refRaw) {
+        const rb = Number(refRaw);
+        if (isNaN(rb) || rb < 0 || rb > 100) {
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+          return res.end(cbSetupErrorHtml('בונוס לא תקין', 'בונוס חבר מביא חבר צריך להיות מספר בין 0 ל־100 שקלים. ההגדרות לא השתנו.'));
+        }
+        s.referralBonusIls = rb;
       }
       cashbackStore.save();
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
@@ -4507,16 +4655,21 @@ async function handleCashback(req, res, url) {
       if (!name) return sendJson(res, 400, { error: 'צריך שם' });
       if (!validPhone(phone)) return sendJson(res, 400, { error: 'מספר טלפון לא תקין' });
       if (rateLimited('cashback:register:' + phone, 30, 60 * 60 * 1000)) return sendJson(res, 429, { error: 'יותר מדי בקשות, נסה שוב מאוחר יותר' });
+      // "חבר מביא חבר" (1.10.0): קוד מפנה אופציונלי בגוף — ref או referredBy.
+      // קוד לא תקין או עצמי מתעלמים ממנו בשקט וההרשמה מצליחה כרגיל.
+      const rawRef = body.ref !== undefined ? body.ref : body.referredBy;
       const token = crypto.randomBytes(24).toString('hex');
       let u = cbUserByPhone(phone);
       if (!u) {
         const code = 'CB-' + (cashbackStore.data.nextCode || 1001);
         cashbackStore.data.nextCode = (cashbackStore.data.nextCode || 1001) + 1;
-        u = { id: uid(), code, name, phone, tokenHash: cbTokenHash(phone, token), createdAt: now() };
+        u = { id: uid(), code, name, phone, tokenHash: cbTokenHash(phone, token), createdAt: now(), referredBy: null };
         cbUsers().push(u);
+        u.referredBy = cbResolveReferrer(rawRef, u);
       } else {
         u.name = name; // רישום חוזר מאותו טלפון: אותו קוד, טוקן חדש (מבטל את הישן)
         u.tokenHash = cbTokenHash(phone, token);
+        if (!u.referredBy) { const ref = cbResolveReferrer(rawRef, u); if (ref) u.referredBy = ref; }
       }
       cashbackStore.save();
       return sendJson(res, 200, { ok: true, user: publicCbUser(u), token, balances: cbBalances(u.code) });
@@ -4554,13 +4707,13 @@ async function handleCashback(req, res, url) {
     // ----- ניהול (קוד ניהול בכותרת x-cashback-admin או adminCode בגוף) -----
     if (p === '/cashback/admin/data' && req.method === 'GET') {
       if (!cbAdminOk(req, null, url)) return sendJson(res, 403, { error: 'קוד ניהול שגוי' });
-      const users = cbUsers().map(u => ({ code: u.code, name: u.name, phone: u.phone, createdAt: u.createdAt, balances: cbBalances(u.code) }));
+      const users = cbUsers().map(u => { const ref = cbReferralInfo(u.code); return { code: u.code, name: u.name, phone: u.phone, createdAt: u.createdAt, balances: cbBalances(u.code), referredBy: u.referredBy || null, bonusIls: ref.bonusIls, referralCount: ref.referralCount, referralPaidCount: ref.referralPaidCount }; });
       const nameOf = (code) => { const u = cbUserByCode(code); return u ? u.name : ''; };
       const phoneOf = (code) => { const u = cbUserByCode(code); return u ? u.phone : ''; };
       const pendingCredits = cbCredits().filter(c => c.status === 'pending')
         .map(c => ({ id: c.id, userCode: c.userCode, userName: nameOf(c.userCode), orderAmount: c.orderAmount, commission: c.commission, creditAmount: c.creditAmount, createdAt: c.createdAt }));
       const pendingWithdrawals = cbWithdrawals().filter(w => w.status === 'pending')
-        .map(w => ({ id: w.id, userCode: w.userCode, userName: nameOf(w.userCode), userPhone: phoneOf(w.userCode), amount: w.amount, method: w.method, createdAt: w.createdAt }));
+        .map(w => ({ id: w.id, userCode: w.userCode, userName: nameOf(w.userCode), userPhone: phoneOf(w.userCode), amount: w.amount, method: w.method, createdAt: w.createdAt, userBonusIls: cbReferralInfo(w.userCode).bonusIls }));
       return sendJson(res, 200, { ok: true, settings: cbSettings(), users, pendingCredits, pendingWithdrawals, ae: Object.assign(cbAeStatusJson(), { unmatched: cbAeUnmatched(), unmatchedCount: cbAeUnmatched().length }) });
     }
 
@@ -4605,6 +4758,11 @@ async function handleCashback(req, res, url) {
         const tp = String(body.trackingParam || '').trim();
         if (!/^[A-Za-z0-9_\-]{1,30}$/.test(tp)) return sendJson(res, 400, { error: 'שם פרמטר מעקב לא תקין' });
         s.trackingParam = tp;
+      }
+      if (body.referralBonusIls !== undefined) {
+        const rb = Number(body.referralBonusIls);
+        if (isNaN(rb) || rb < 0 || rb > 100) return sendJson(res, 400, { error: 'בונוס חבר מביא חבר לא תקין (0–100)' });
+        s.referralBonusIls = rb;
       }
       cashbackStore.save();
       return sendJson(res, 200, { ok: true, settings: s });
@@ -4660,7 +4818,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.9.9',
+      version: '1.10.1',
       services: [
         { name: 'statusone', version: '1.8.0', basePath: '/' },
         { name: 'barber-queue', version: '1.0.0', basePath: '/api' },
@@ -4721,10 +4879,10 @@ if (require.main === module) {
     console.log('מבצעים אוטומטיים לטלגרם: ' + (deals.enabled ? ('פעילים, עד ' + deals.dailyLimit + ' ביום') : 'כבויים מההגדרות') + ' (קבוצה: ' + (deals.groupKnown ? 'ידועה' : 'עדיין לא ידועה') + ')');
   });
 }
-module.exports = { server, cashbackStore, handleCashback, cbImportCsv, cbParseCsv, cbBalances, cbMapColumns, cbNormCode, aeCall, aeSign, aeSyncOrders, aeGenerateLink, aeFindSubCode, aeConfigured, cbAeStatusJson,
+module.exports = { server, cashbackStore, handleCashback, cbImportCsv, cbParseCsv, cbBalances, cbMapColumns, cbNormCode, cbBonuses, cbReferralInfo, cbResolveReferrer, cbAddCredit, aeCall, aeSign, aeSyncOrders, aeGenerateLink, aeFindSubCode, aeConfigured, cbAeStatusJson,
   aeStartAutoSync, aeStopAutoSync, aeAutoSyncTick, aeAutoSyncState, aeSyncIntervalHours, AE_FIRST_SYNC_DELAY_MS,
-  tgCall, tgSend, tgNotifyOwner, tgPostDeal, tgTrackedDealLink, tgStatusJson, tgState, tgGroupId, tgOwnerId, tgTokenSet, handleTelegramWebhook,
-  aeFetchHotProducts, aeExtractProductArray, tgAutoDealState, tgAutoDealStatusJson, tgPostOneAutoDeal, tgAutoDealTick, tgStartAutoDeals, tgStopAutoDeals, tgAutoDealSetEnabled, tgAutoDealSetLimit, TG_DEAL_TICK_MS, TG_DEAL_FIRST_DELAY_MS,
+  tgCall, tgSend, tgSendPhoto, tgNotifyOwner, tgPostDeal, tgTrackedDealLink, tgDealText, tgDealCaption, tgStatusJson, tgState, tgGroupId, tgOwnerId, tgTokenSet, handleTelegramWebhook,
+  aeFetchHotProducts, aeExtractProductArray, aeNormHotProduct, aeProductIdFromUrl, aeFetchProductInfo, tgAutoDealState, tgAutoDealStatusJson, tgPostOneAutoDeal, tgAutoDealTick, tgStartAutoDeals, tgStopAutoDeals, tgAutoDealSetEnabled, tgAutoDealSetLimit, TG_DEAL_TICK_MS, TG_DEAL_FIRST_DELAY_MS,
   __setAutoDealNow: (fn) => { tgDealNowFn = (typeof fn === 'function') ? fn : () => Date.now(); },
   __setTgTransport: (fn) => { tgTransport = fn; },
   __setAeTransport: (fn) => { aeTransport = fn; }, statusStore, barberStore, familyStore, linksStore, attendanceStore, agentStore, shawarmaStore, recipesStore, gabaiStore, guardStore, handleGuard, haversineKm, guardAlertActive, GUARD_ALERT_TTL_MS, GUARD_COOLDOWN_MS, handleGabai, gabaiLineKey, gabaiPublicData, gabaiPublicView, gabaiStripAliyahLine, gabaiCheckAdmin, normalizePhone, validPhone, feedFor, viewsFor, STATUS_TTL_MS, isOwnerPhone, isOwnerUser, isAdminBlocked,

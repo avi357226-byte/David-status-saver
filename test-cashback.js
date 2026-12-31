@@ -58,7 +58,7 @@ const BADADMIN = { 'x-cashback-admin': 'wrong' };
     let r = await get(base, '/cashback/ping');
     check('ping ok', r.status === 200 && r.json.ok === true && r.json.cashback === 'ok');
     r = await get(base, '/health');
-    check('health כולל cashback', r.json.cashback === 'ok' && r.json.version === '1.9.9' && r.json.services.some(s => s.name === 'cashback') && r.json.services.some(s => s.name === 'aeApiAgent'));
+    check('health כולל cashback', r.json.cashback === 'ok' && r.json.version === '1.10.1' && r.json.services.some(s => s.name === 'cashback') && r.json.services.some(s => s.name === 'aeApiAgent'));
 
     // הרשמה
     r = await post(base, '/cashback/register', { name: 'ישראל כהן', phone: '0501234567' });
@@ -201,6 +201,105 @@ const BADADMIN = { 'x-cashback-admin': 'wrong' };
     r = await get(base, '/cashback/config');
     check('אחרי קישור פסול ב־setup הקישור נשאר', r.json.affiliateLink === 'https://s.click.aliexpress.com/e/_SETUP1');
 
+    // ----- "חבר מביא חבר" (1.10.0): הפניות ובונוס בשקלים -----
+    // דף ההגדרות כולל את שדה הבונוס עם ברירת המחדל 5
+    pg = await getText(base, '/cashback/setup');
+    check('דף setup כולל שדה בונוס חבר מביא חבר (5)', pg.text.includes('name="referralBonus"') && pg.text.includes('בונוס חבר מביא חבר') && pg.text.includes('value="5"'));
+    // config חושף את הבונוס לאפליקציה
+    r = await get(base, '/cashback/config');
+    check('config: בונוס ברירת מחדל 5, תוכנית פעילה', r.json.referralBonusIls === 5 && r.json.referralEnabled === true, JSON.stringify(r.json));
+
+    // מפנה ומופנה ראשון
+    r = await post(base, '/cashback/register', { name: 'מפנה ראשי', phone: '0501111111' });
+    check('הרשמת מפנה', r.status === 200 && r.json.user.code === 'CB-1003' && r.json.user.referredBy === null && r.json.user.bonusIls === 0 && r.json.user.referralCount === 0 && r.json.user.referralPaidCount === 0, JSON.stringify(r.json.user));
+    const refToken = r.json.token;
+    r = await post(base, '/cashback/register', { name: 'חבר חדש', phone: '0502222222', ref: 'CB-1003' });
+    check('הרשמה עם ref תקין', r.status === 200 && r.json.user.code === 'CB-1004' && r.json.user.referredBy === 'CB-1003', JSON.stringify(r.json.user));
+    r = await get(base, '/cashback/me?code=CB-1003&token=' + refToken);
+    check('מפנה: referralCount=1, עדיין בלי בונוס', r.json.user.referralCount === 1 && r.json.user.referralPaidCount === 0 && r.json.user.bonusIls === 0, JSON.stringify(r.json.user));
+
+    // ref לא קיים / עצמי — ההרשמה מצליחה וה־referredBy נשאר null
+    r = await post(base, '/cashback/register', { name: 'בלי מפנה', phone: '0503333333', ref: 'CB-9999' });
+    check('ref לא קיים — מתעלמים, הרשמה מצליחה', r.status === 200 && r.json.user.code === 'CB-1005' && r.json.user.referredBy === null, JSON.stringify(r.json.user));
+    r = await post(base, '/cashback/register', { name: 'בלי מפנה', phone: '0503333333', ref: 'CB-1005' });
+    check('ref עצמי (אותו קוד/טלפון) — מתעלמים', r.status === 200 && r.json.user.referredBy === null, JSON.stringify(r.json.user));
+    // שם שדה חלופי referredBy + קוד מספרי מתנרמל
+    r = await post(base, '/cashback/register', { name: 'חבר שני', phone: '0504444444', referredBy: '1003' });
+    check('referredBy חלופי + נרמול קוד מספרי', r.status === 200 && r.json.user.code === 'CB-1006' && r.json.user.referredBy === 'CB-1003', JSON.stringify(r.json.user));
+
+    // קנייה ראשונה של המופנה (ייבוא CSV) → בונוס ₪5 למפנה, פעם אחת בלבד
+    r = await post(base, '/cashback/admin/import', { csv: 'CB-1004,100,10' }, ADMIN);
+    check('ייבוא למופנה זיכה', r.status === 200 && r.json.credited === 1);
+    r = await get(base, '/cashback/me?code=CB-1003&token=' + refToken);
+    check('בונוס שולם פעם אחת: ₪5', r.json.user.bonusIls === 5 && r.json.user.referralPaidCount === 1 && r.json.user.referralCount === 2, JSON.stringify(r.json.user));
+    r = await post(base, '/cashback/admin/import', { csv: 'CB-1004,100,10' }, ADMIN);
+    check('ייבוא שני למופנה זיכה', r.status === 200 && r.json.credited === 1);
+    r = await get(base, '/cashback/me?code=CB-1003&token=' + refToken);
+    check('אין בונוס כפול על קנייה שנייה', r.json.user.bonusIls === 5 && r.json.user.referralPaidCount === 1);
+    // זיכוי למשתמש בלי מפנה — אין בונוס לאף אחד
+    r = await post(base, '/cashback/admin/import', { csv: 'CB-1005,100,10' }, ADMIN);
+    check('ייבוא למשתמש בלי מפנה זיכה', r.status === 200 && r.json.credited === 1);
+    r = await get(base, '/cashback/admin/data', ADMIN);
+    const u1005 = r.json.users.find(x => x.code === 'CB-1005');
+    check('בלי מפנה: bonusIls נשאר 0', !!u1005 && u1005.bonusIls === 0 && u1005.referralPaidCount === 0);
+    const u1003 = r.json.users.find(x => x.code === 'CB-1003');
+    check('admin/data: מפנה עם bonusIls=5, הפניות ובונוסים', !!u1003 && u1003.bonusIls === 5 && u1003.referralCount === 2 && u1003.referralPaidCount === 1 && u1003.referredBy === null);
+    const u1004 = r.json.users.find(x => x.code === 'CB-1004');
+    check('admin/data: המופנה מסומן referredBy', !!u1004 && u1004.referredBy === 'CB-1003');
+
+    // שינוי סכום הבונוס מדף ההגדרות: קוד שגוי נדחה, קוד נכון שומר
+    sv = await postForm(base, '/cashback/setup/save', { adminCode: 'wrong', referralBonus: '10' });
+    check('setup/save בונוס עם קוד שגוי → 403', sv.status === 403, 'status=' + sv.status);
+    r = await get(base, '/cashback/config');
+    check('אחרי קוד שגוי הבונוס נשאר 5', r.json.referralBonusIls === 5);
+    sv = await postForm(base, '/cashback/setup/save', { adminCode: 'test-admin', referralBonus: '10' });
+    check('setup/save בונוס 10 → נשמר ומוצג באישור', sv.status === 200 && sv.text.includes('נשמר') && sv.text.includes('₪10'), 'status=' + sv.status);
+    r = await get(base, '/cashback/config');
+    check('config: בונוס 10, תוכנית פעילה', r.json.referralBonusIls === 10 && r.json.referralEnabled === true);
+    // המופנה השני קונה פעם ראשונה → בונוס בסכום החדש
+    r = await post(base, '/cashback/admin/import', { csv: 'CB-1006,100,10' }, ADMIN);
+    check('ייבוא למופנה שני זיכה', r.status === 200 && r.json.credited === 1);
+    r = await get(base, '/cashback/me?code=CB-1003&token=' + refToken);
+    check('בונוס שני בסכום החדש: סה"כ ₪15', r.json.user.bonusIls === 15 && r.json.user.referralPaidCount === 2, JSON.stringify(r.json.user));
+
+    // כיבוי התוכנית (0): מופנה חדש קונה פעם ראשונה → אין בונוס
+    sv = await postForm(base, '/cashback/setup/save', { adminCode: 'test-admin', referralBonus: '0' });
+    check('setup/save בונוס 0 → נשמר', sv.status === 200);
+    r = await get(base, '/cashback/config');
+    check('config: תוכנית כבויה', r.json.referralBonusIls === 0 && r.json.referralEnabled === false);
+    r = await post(base, '/cashback/register', { name: 'חבר שלישי', phone: '0505555555', ref: 'CB-1003' });
+    check('הרשמה עם ref כשהתוכנית כבויה', r.status === 200 && r.json.user.code === 'CB-1007' && r.json.user.referredBy === 'CB-1003', JSON.stringify(r.json.user));
+    r = await post(base, '/cashback/admin/import', { csv: 'CB-1007,100,10' }, ADMIN);
+    check('ייבוא למופנה שלישי זיכה', r.status === 200 && r.json.credited === 1);
+    r = await get(base, '/cashback/me?code=CB-1003&token=' + refToken);
+    check('כבוי: אין בונוס על קנייה ראשונה', r.json.user.bonusIls === 15 && r.json.user.referralPaidCount === 2 && r.json.user.referralCount === 3, JSON.stringify(r.json.user));
+
+    // אותו שינוי דרך ניהול ה־JSON: ערך פסול נדחה, 0 תקין
+    r = await post(base, '/cashback/admin/settings', { referralBonusIls: 101 }, ADMIN);
+    check('admin/settings בונוס מעל 100 נדחה', r.status === 400);
+    r = await post(base, '/cashback/admin/settings', { referralBonusIls: 0 }, ADMIN);
+    check('admin/settings בונוס 0 נשמר', r.status === 200 && r.json.settings.referralBonusIls === 0);
+
+    // הבונוס מופיע בניהול ליד בקשת משיכה של המפנה (סכום $ ובונוס ₪ יחד)
+    r = await post(base, '/cashback/admin/import', { csv: 'CB-1003,200,20' }, ADMIN);
+    check('ייבוא למפנה עצמו זיכה', r.status === 200 && r.json.credited === 1);
+    r = await post(base, '/cashback/admin/approve', {}, ADMIN);
+    check('אישור ממתינים לפני משיכת המפנה', r.status === 200);
+    r = await get(base, '/cashback/me?code=CB-1003&token=' + refToken);
+    const refAvail = r.json.balances.available;
+    check('למפנה יש יתרה זמינה למשיכה', refAvail > 0, JSON.stringify(r.json.balances));
+    r = await post(base, '/cashback/withdraw', { code: 'CB-1003', token: refToken, amount: refAvail, method: 'bit' });
+    check('משיכת המפנה נוצרה', r.status === 200 && r.json.withdrawal.status === 'pending', JSON.stringify(r.json));
+    r = await get(base, '/cashback/admin/data', ADMIN);
+    const wd = r.json.pendingWithdrawals.find(x => x.userCode === 'CB-1003');
+    check('admin/data: ליד המשיכה מופיע בונוס ₪15', !!wd && wd.userBonusIls === 15 && wd.amount === refAvail, JSON.stringify(wd));
+
+    // יחידה: פותר קוד המפנה
+    check('cbResolveReferrer: תקין', mod.cbResolveReferrer('CB-1003', { code: 'CB-2000', phone: '0509999999' }) === 'CB-1003');
+    check('cbResolveReferrer: לא קיים / ריק', mod.cbResolveReferrer('CB-9999', { code: 'CB-2000', phone: '0509999999' }) === null && mod.cbResolveReferrer('', { code: 'CB-2000', phone: '0509999999' }) === null);
+    check('cbResolveReferrer: עצמי לפי קוד', mod.cbResolveReferrer('CB-1003', { code: 'CB-1003', phone: '0509999999' }) === null);
+    check('cbResolveReferrer: עצמי לפי טלפון', mod.cbResolveReferrer('CB-1003', { code: 'CB-2000', phone: '+972501111111' }) === null);
+
     // יחידה: מפרק CSV עם מירכאות ופסיק בתוך שדה
     const rows = mod.cbParseCsv('af,note,commission\n"CB-1001","a,b",12.5');
     check('cbParseCsv מירכאות', rows.length === 2 && rows[1][1] === 'a,b' && rows[1][2] === '12.5');
@@ -209,6 +308,45 @@ const BADADMIN = { 'x-cashback-admin': 'wrong' };
     await close(mod);
     fs.rmSync(dir, { recursive: true, force: true });
   }
+
+  // ---------- בונוס הפניה דרך סנכרון ה־API (שרת נפרד, מפתחות דמה) ----------
+  // אותו cbAddCredit משותף: זיכוי ראשון שנוצר מהסנכרון משלם בונוס למפנה.
+  {
+    const dir2 = fs.mkdtempSync(path.join(os.tmpdir(), 'cb-test-ae-'));
+    for (const k of Object.keys(require.cache)) delete require.cache[k];
+    process.env.DATA_DIR = dir2;
+    process.env.CASHBACK_ADMIN_CODE = 'test-admin';
+    process.env.AE_APP_KEY = 'test-key';
+    process.env.AE_APP_SECRET = 'test-secret';
+    delete process.env.NODE_ENV;
+    delete process.env.GEMINI_API_KEY;
+    const mod2 = require('./server.js');
+    const base2 = await listen(mod2);
+    try {
+      let r = await post(base2, '/cashback/register', { name: 'מפנה API', phone: '0506666666' });
+      const refTok2 = r.json.token;
+      check('AE: מפנה נרשם CB-1001', r.json.user.code === 'CB-1001', JSON.stringify(r.json.user));
+      r = await post(base2, '/cashback/register', { name: 'חבר API', phone: '0507777777', ref: 'CB-1001' });
+      check('AE: חבר נרשם עם מפנה', r.json.user.code === 'CB-1002' && r.json.user.referredBy === 'CB-1001', JSON.stringify(r.json.user));
+      mod2.__setAeTransport(async () => JSON.stringify({
+        aliexpress_affiliate_order_list_response: { resp_result: { resp_code: 200, resp_msg: 'success', result: { current_page_no: 1, total_record_count: 1, orders: { order: [{ order_id: 'R1', order_amount: '50.00', paid_commission: 10, order_status: 'Payment Completed', sub_id: 'CB-1002' }] } } } }
+      }));
+      r = await post(base2, '/cashback/admin/ae-sync', {}, ADMIN);
+      check('AE: סנכרון זיכה את החבר', r.status === 200 && r.json.credited === 1, JSON.stringify(r.json));
+      r = await get(base2, '/cashback/me?code=CB-1001&token=' + refTok2);
+      check('AE: בונוס ₪5 למפנה מהסנכרון', r.json.user.bonusIls === 5 && r.json.user.referralPaidCount === 1 && r.json.user.referralCount === 1, JSON.stringify(r.json.user));
+      r = await post(base2, '/cashback/admin/ae-sync', {}, ADMIN);
+      check('AE: סנכרון חוזר בלי זיכוי כפול', r.status === 200 && r.json.credited === 0, JSON.stringify(r.json));
+      r = await get(base2, '/cashback/me?code=CB-1001&token=' + refTok2);
+      check('AE: הבונוס לא שולם שוב', r.json.user.bonusIls === 5 && r.json.user.referralPaidCount === 1);
+    } finally {
+      await close(mod2);
+      delete process.env.AE_APP_KEY;
+      delete process.env.AE_APP_SECRET;
+      fs.rmSync(dir2, { recursive: true, force: true });
+    }
+  }
+
   console.log('\nתוצאה: ' + pass + ' עברו, ' + fail + ' נכשלו');
   process.exit(fail ? 1 : 0);
 })().catch(e => { console.error(e); process.exit(1); });
