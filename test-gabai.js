@@ -62,7 +62,7 @@ const TIMES1 = '06:30|13:15|18:00|07:00|12:30|17:45';
 
   // --- health ---
   let r = await get(base, '/health');
-  check('/health version 1.9.4', r.json && r.json.version === '1.9.4', JSON.stringify(r.json && r.json.version));
+  check('/health version 1.9.5', r.json && r.json.version === '1.9.5', JSON.stringify(r.json && r.json.version));
   check('/health gabai: ok', r.json && r.json.gabai === 'ok');
   check('/health services כולל gabai', r.json && r.json.services.some(s => s.name === 'gabai' && s.basePath === '/gabai'));
   check('/health עדיין כולל את כל השירותים הקודמים', r.json && ['statusone', 'barber-queue', 'family-locator', 'links', 'attendance', 'agent', 'shawarma', 'recipes-ai'].every(n => r.json.services.some(s => s.name === n)));

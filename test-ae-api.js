@@ -69,7 +69,7 @@ function orderListResponse(orders) {
     const base = await listen(mod);
     try {
       let r = await get(base, '/health');
-      check('health 1.9.4 + aeApiAgent not-configured', r.json.version === '1.9.4' && r.json.aeApiAgent === 'not-configured' && r.json.services.some(s => s.name === 'aeApiAgent'));
+      check('health 1.9.5 + aeApiAgent not-configured', r.json.version === '1.9.5' && r.json.aeApiAgent === 'not-configured' && r.json.services.some(s => s.name === 'aeApiAgent'));
       r = await get(base, '/cashback/api-status?admin=test-admin');
       check('api-status בלי מפתחות: configured=false', r.status === 200 && r.json.configured === false && r.json.error === 'not_configured' && r.json.ok === false, JSON.stringify(r.json));
       r = await get(base, '/cashback/api-status');
@@ -94,11 +94,12 @@ function orderListResponse(orders) {
       const code = r.json.user.code, token = r.json.token;
       check('נרשם CB-1001', code === 'CB-1001', JSON.stringify(r.json));
 
-      let signOk = true, sawMethods = [];
+      let signOk = true, sawMethods = [], sawSignMethods = [];
       let phase = 1;
       mod.__setAeTransport(async (url, bodyStr) => {
         const params = Object.fromEntries(new URLSearchParams(bodyStr));
         sawMethods.push(params.method);
+        sawSignMethods.push(params.sign_method);
         // אימות חתימה: בנייה מחדש לפי הפרוטוקול
         const sign = params.sign; delete params.sign;
         let baseStr = '';
@@ -130,6 +131,7 @@ function orderListResponse(orders) {
       r = await post(base, '/cashback/admin/ae-sync', {}, ADMIN);
       check('sync1: fetched=4 credited=2 unmatched=1', r.json.fetched === 4 && r.json.credited === 2 && r.json.unmatched === 1, JSON.stringify(r.json));
       check('חתימת HMAC תקינה בכל הקריאות', signOk);
+      check('sign_method הוא hmac-sha256 בכל הקריאות (1.9.5)', sawSignMethods.length > 0 && sawSignMethods.every(m => m === 'hmac-sha256'), sawSignMethods.join(','));
       check('נקראה order.list', sawMethods.includes('aliexpress.affiliate.order.list'));
 
       r = await get(base, '/cashback/me?code=' + code + '&token=' + token);
@@ -161,6 +163,40 @@ function orderListResponse(orders) {
 
       const page = await getText(base, '/cashback/setup');
       check('דף setup מראה API מוגדר + סנכרון אחרון', page.text.includes('מוגדר') && page.text.includes('סנכרון אחרון'));
+    } finally { await close(mod); }
+  }
+
+  // ---------- חלק ג: error_response אמיתי — הפירוט לא נבלע (1.9.5) ----------
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ae-test-c-'));
+    const mod = freshServer(dir, true);
+    const base = await listen(mod);
+    try {
+      const SUB = 'The signature is invalid, please verify your parameters';
+      mod.__setAeTransport(async () => JSON.stringify({
+        error_response: { code: '27', msg: 'Invalid signature', sub_code: 'isv.invalid-signature', sub_msg: SUB, request_id: 'req-test-1' }
+      }));
+
+      let r = await post(base, '/cashback/admin/ae-sync', {}, ADMIN);
+      check('sync כושל: error מכיל את פירוט AliExpress (sub_msg)', r.json && typeof r.json.error === 'string' && r.json.error.includes(SUB), JSON.stringify(r.json));
+      check('sync כושל: error הוא לא רק הקוד הגנרי ae_api_error', !!r.json && r.json.error !== 'ae_api_error', JSON.stringify(r.json && r.json.error));
+
+      r = await get(base, '/cashback/api-status?admin=test-admin');
+      check('api-status: error מכיל את הפירוט המלא', r.json.ok === false && typeof r.json.error === 'string' && r.json.error.includes(SUB), JSON.stringify(r.json));
+      check('api-status: lastResult.error מכיל את הפירוט המלא', !!(r.json.lastResult && typeof r.json.lastResult.error === 'string' && r.json.lastResult.error.includes(SUB)), JSON.stringify(r.json.lastResult));
+      check('api-status לא מכיל את הסוד', !JSON.stringify(r.json).includes(SECRET_TEST));
+
+      const syncPage = await postForm(base, '/cashback/setup/sync', { adminCode: 'test-admin' });
+      check('דף תוצאת הסנכרון מדפיס את פירוט השגיאה', syncPage.status === 200 && syncPage.text.includes(SUB), syncPage.text.slice(0, 300));
+
+      const errFile = path.join(dir, 'cashback', 'ae-raw', 'last-error.json');
+      check('ae-raw/last-error.json נשמר', fs.existsSync(errFile));
+      if (fs.existsSync(errFile)) {
+        const raw = fs.readFileSync(errFile, 'utf8');
+        const parsed = JSON.parse(raw);
+        check('last-error.json הוא ה־error_response הגולמי', parsed.sub_msg === SUB && parsed.code === '27' && parsed.sub_code === 'isv.invalid-signature', raw.slice(0, 200));
+        check('last-error.json לא מכיל את הסוד', !raw.includes(SECRET_TEST));
+      }
     } finally { await close(mod); }
   }
 

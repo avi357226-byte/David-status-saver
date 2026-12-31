@@ -1,7 +1,7 @@
 # שרת משולב — כל האפליקציות של דוד בשירות Render אחד
 
 שרת אחד שמריץ את כל השירותים באותו שירות Render, אז משלמים על שירות אחד
-($7/חודש) במקום אחד לכל אפליקציה. גרסה נוכחית: **1.9.4**.
+($7/חודש) במקום אחד לכל אפליקציה. גרסה נוכחית: **1.9.5**.
 
 - StatusOne בשורש הכתובת (`/auth`, `/statuses`, `/admin`...).
 - תור לספר תחת `/api`, מיקום משפחתי תחת `/family`, קישורי AliExpress תחת
@@ -13,7 +13,7 @@
 - הנתונים של כל אפליקציה נשמרים בנפרד בתוך `DATA_DIR`, תיקייה לכל שירות
   (`status`, `barber`, `family`, `links`, `attendance`, `agent`, `shawarma`,
   `recipes`, `gabai`, `guard`, `cashback`).
-- `GET /health` מחזיר את גרסת השרת (1.9.4) ואת רשימת כל השירותים עם שדה
+- `GET /health` מחזיר את גרסת השרת (1.9.5) ואת רשימת כל השירותים עם שדה
   מצב לכל אחד (`gabai: "ok"`, `recipesAi: "ok" | "not-configured"` וכו').
 
 ## הגבאי (`/gabai`) — חדש ב־1.7.0
@@ -140,6 +140,12 @@
   (`aliexpress.affiliate.link.generate`) זמינה כבדיקה: טופס
   `POST /cashback/setup/linktest` או `POST /cashback/admin/ae-link`.
   תשובות גולמיות של order.list נשמרות ב־`cashback/ae-raw/` לדיבוג.
+  **1.9.5:** שיטת החתימה תוקנה ל־`hmac-sha256` (TOP דוחה את `sha256`),
+  ופירוט השגיאה המלא של AliExpress (code | msg | sub_msg) נשמר כעת
+  ב־`lastResult.error`, מוצג בדף תוצאת הסנכרון וב־`api-status` (במקום
+  `ae_api_error` כללי), וה־error_response הגולמי של הכשל הראשון בכל
+  סנכרון נשמר ב־`cashback/ae-raw/last-error.json`. הפירוט מכיל רק טקסט
+  שגיאה של AliExpress — לעולם לא את הסוד או את החתימה.
   ⚠️ שמות השדות המדויקים (בפרט שדה תת־המעקב) לא אומתו מול מפתח אמיתי —
   המתאם מחפש בכמה שדות מועמדים וסורק כל ערך אחרי תבנית CB-xxxx.
   בדיקות: `node test-ae-api.js` (עם transport מזויף, בלי מפתח אמיתי).

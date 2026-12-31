@@ -3157,7 +3157,9 @@ function aePostForm(urlStr, bodyStr) {
 }
 async function aeCall(method, biz) {
   if (!aeConfigured()) { const e = new Error('ae_not_configured'); e.code = 'ae_not_configured'; throw e; }
-  const params = { method, app_key: AE_APP_KEY, timestamp: String(Date.now()), format: 'json', v: '2.0', sign_method: 'sha256' };
+  // 1.9.5: AliExpress TOP מצפה ל־'hmac-sha256' כשיטת חתימה ל־HMAC-SHA256
+  // (הערך 'sha256' נדחה על ידי השרת האמיתי).
+  const params = { method, app_key: AE_APP_KEY, timestamp: String(Date.now()), format: 'json', v: '2.0', sign_method: 'hmac-sha256' };
   for (const [k, v] of Object.entries(biz || {})) {
     if (v !== undefined && v !== null && v !== '') params[k] = String(v);
   }
@@ -3167,8 +3169,15 @@ async function aeCall(method, biz) {
   try { json = JSON.parse(text); } catch (e) { const err = new Error('ae_bad_response'); err.code = 'ae_bad_response'; throw err; }
   if (json && json.error_response) {
     const er = json.error_response;
-    const err = new Error('ae_api_error: ' + String(er.sub_msg || er.msg || er.code || 'unknown').slice(0, 160));
+    // 1.9.5: שומרים את פירוט השגיאה המלא של AliExpress (code | msg | sub_msg)
+    // בהודעת השגיאה, כדי שיגיע לדף התוצאה ול־api-status ודוד יוכל לצלם את
+    // הסיבה המדויקת. הפירוט מורכב אך ורק משדות ה־error_response של
+    // AliExpress — הוא לעולם לא כולל את הסוד, את מחרוזת בסיס החתימה או את
+    // החתימה עצמה, כי אף אחד מאלה אינו חלק מהתשובה של AliExpress.
+    const detail = [er.code, er.msg, er.sub_msg].filter(Boolean).join(' | ');
+    const err = new Error('ae_api_error: ' + String(detail || 'unknown').slice(0, 280));
     err.code = 'ae_api_error';
+    err.aeErrorResponse = er; // נשמר גולמי ב־ae-raw/last-error.json בנתיב התפיסה של הסנכרון
     throw err;
   }
   return json;
@@ -3323,7 +3332,20 @@ async function aeSyncOrders() {
     }
     return summary;
   } catch (e) {
-    summary.error = String(e.code || e.message || 'ae_error').slice(0, 200);
+    // 1.9.5: שומרים את הודעת השגיאה המלאה (שכוללת את פירוט AliExpress
+    // מ־aeCall), לא רק את הקוד הגנרי 'ae_api_error' שבלע את הסיבה.
+    // מוגבל ל־300 תווים. ההודעה לא יכולה להכיל את הסוד (ראה aeCall).
+    summary.error = String(e.message || e.code || 'ae_error').slice(0, 300);
+    // שמירת ה־error_response הגולמי של הקריאה הראשונה שנכשלה בסנכרון הזה
+    // (aeFetchOrders נעצר בקריאה הכושלת הראשונה), לבדיקה מאוחרת.
+    // הקובץ נדרס בכל סנכרון כושל.
+    if (e.aeErrorResponse) {
+      try {
+        const dir = path.join(DATA_DIR, 'cashback', 'ae-raw');
+        fs.mkdirSync(dir, { recursive: true });
+        fs.writeFileSync(path.join(dir, 'last-error.json'), JSON.stringify(e.aeErrorResponse, null, 1));
+      } catch (_) { /* דיבוג בלבד — לא מפיל סנכרון */ }
+    }
     const st = cbAeSyncState();
     st.lastSync = now();
     st.lastResult = { fetched: summary.fetched, credited: summary.credited, updated: summary.updated, removed: summary.removed, unmatched: summary.unmatched, error: summary.error };
@@ -4260,7 +4282,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.9.4',
+      version: '1.9.5',
       services: [
         { name: 'statusone', version: '1.8.0', basePath: '/' },
         { name: 'barber-queue', version: '1.0.0', basePath: '/api' },
