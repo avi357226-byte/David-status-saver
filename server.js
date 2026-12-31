@@ -98,7 +98,7 @@ const gabaiStore = new JsonStore(path.join(DATA_DIR, 'gabai'),
 const guardStore = new JsonStore(path.join(DATA_DIR, 'guard'),
   { users: [], alerts: [] }, []);
 const cashbackStore = new JsonStore(path.join(DATA_DIR, 'cashback'),
-  { users: [], credits: [], withdrawals: [], settings: { cashbackPercent: 50, affiliateLink: '', trackingParam: 'af' }, nextCode: 1001 }, []);
+  { users: [], credits: [], withdrawals: [], settings: { cashbackPercent: 50, affiliateLink: '', trackingParam: 'af' }, nextCode: 1001, aeOrders: [], aeUnmatched: [], aeSync: { lastSync: 0, lastResult: null } }, []);
 
 // ---------- עזרים משותפים ----------
 const now = () => Date.now();
@@ -2982,6 +2982,11 @@ async function handleGuard(req, res, url) {
 // ⚠️ שיוך קנייה למשתמש תלוי בכך ש־AliExpress מכבדת את פרמטר af ומציגה אותו
 // בדוחות — מאומת רק בקניית בדיקה אמיתית. אין אימות SMS: מי שיודע קוד+טוקן
 // של אחר רואה את יתרותיו (אותה מגבלת מצב־בדיקה כמו שאר השירותים).
+// חדש ב־1.9.3: סוכן AliExpress Affiliate API — מושך הזמנות מה־API הרשמי
+// (מפתחות AE_APP_KEY/AE_APP_SECRET במשתני סביבה בלבד, אף פעם לא בקוד),
+// מזכה אוטומטית משתמש שהקוד שלו (CB-xxxx) מופיע בשדה תת־המעקב של ההזמנה,
+// ושומר הזמנות בלי שיוך לרשימת "לא משויך" לזיכוי ידני. סנכרון ידני מדף
+// ההגדרות (POST /cashback/setup/sync) או POST /cashback/admin/ae-sync.
 // חדש ב־1.9.2: דף הגדרות פשוט בלי JavaScript (GET /cashback/setup +
 // POST /cashback/setup/save) — כי בדפדפן של דוד כפתורי דף הניהול לא הגיבו.
 // חדש ב־1.9.1: קישור השותפים של דוד + שם פרמטר המעקב נשמרים בהגדרות השרת
@@ -3100,6 +3105,238 @@ function cbImportCsv(text, percent) {
   if (credited) cashbackStore.save();
   return { credited, skipped, totalCommission: cbRound(totalCommission), totalCredit: cbRound(totalCredit), details };
 }
+// ---------- סוכן AliExpress Affiliate API (חדש ב־1.9.3) ----------
+// לקוח TOP סטנדרטי מול https://api-sg.aliexpress.com/sync עם חתימת
+// HMAC-SHA256. המפתח והסוד מגיעים רק ממשתני הסביבה AE_APP_KEY /
+// AE_APP_SECRET (דוד הדביק אותם בעצמו ב־Render) — הסוד אף פעם לא נרשם
+// ללוג, לא נשמר בדיסק ולא מוחזר בשום תשובה.
+// מטבע: כמו ייבוא ה־CSV הקיים — סכומי AliExpress (דולר) נשמרים כמו שהם,
+// בלי המרה, כדי שזיכויי API וזיכויי CSV יחיו באותה יתרה.
+const AE_APP_KEY = process.env.AE_APP_KEY || '';
+const AE_APP_SECRET = process.env.AE_APP_SECRET || '';
+const AE_API_URL = process.env.AE_API_URL || 'https://api-sg.aliexpress.com/sync';
+let aeTransport = null; // לבדיקות בלבד: (url, bodyString) => Promise<string>
+function aeConfigured() { return !!(AE_APP_KEY && AE_APP_SECRET); }
+function cbAeOrders() { if (!Array.isArray(cashbackStore.data.aeOrders)) cashbackStore.data.aeOrders = []; return cashbackStore.data.aeOrders; }
+function cbAeUnmatched() { if (!Array.isArray(cashbackStore.data.aeUnmatched)) cashbackStore.data.aeUnmatched = []; return cashbackStore.data.aeUnmatched; }
+function cbAeSyncState() {
+  const st = cashbackStore.data.aeSync;
+  if (!st || typeof st !== 'object') cashbackStore.data.aeSync = { lastSync: 0, lastResult: null };
+  return cashbackStore.data.aeSync;
+}
+function aeSign(params) {
+  let base = '';
+  for (const k of Object.keys(params).sort()) base += k + params[k];
+  return crypto.createHmac('sha256', AE_APP_SECRET).update(base).digest('hex').toUpperCase();
+}
+function aePostForm(urlStr, bodyStr) {
+  if (aeTransport) return aeTransport(urlStr, bodyStr);
+  return new Promise((resolve, reject) => {
+    const u = new URL(urlStr);
+    const req = https.request({
+      method: 'POST', hostname: u.hostname, port: u.port || 443, path: u.pathname + u.search,
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded;charset=utf-8', 'Content-Length': Buffer.byteLength(bodyStr) },
+      timeout: 20000
+    }, (resp) => {
+      const chunks = [];
+      resp.on('data', c => chunks.push(c));
+      resp.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    });
+    req.on('timeout', () => req.destroy(new Error('ae_timeout')));
+    req.on('error', reject);
+    req.write(bodyStr);
+    req.end();
+  });
+}
+async function aeCall(method, biz) {
+  if (!aeConfigured()) { const e = new Error('ae_not_configured'); e.code = 'ae_not_configured'; throw e; }
+  const params = { method, app_key: AE_APP_KEY, timestamp: String(Date.now()), format: 'json', v: '2.0', sign_method: 'sha256' };
+  for (const [k, v] of Object.entries(biz || {})) {
+    if (v !== undefined && v !== null && v !== '') params[k] = String(v);
+  }
+  params.sign = aeSign(params);
+  const text = await aePostForm(AE_API_URL, new URLSearchParams(params).toString());
+  let json;
+  try { json = JSON.parse(text); } catch (e) { const err = new Error('ae_bad_response'); err.code = 'ae_bad_response'; throw err; }
+  if (json && json.error_response) {
+    const er = json.error_response;
+    const err = new Error('ae_api_error: ' + String(er.sub_msg || er.msg || er.code || 'unknown').slice(0, 160));
+    err.code = 'ae_api_error';
+    throw err;
+  }
+  return json;
+}
+function aeFmtTime(d) {
+  const p = n => String(n).padStart(2, '0');
+  return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds());
+}
+function aeExtractOrderArray(resp) {
+  const top = resp && resp.aliexpress_affiliate_order_list_response;
+  const rr = top && top.resp_result;
+  const r = rr && rr.result;
+  if (!r) return [];
+  let o = r.orders || r.order_list || r.order || [];
+  if (o && !Array.isArray(o)) o = o.order || o.orders || [];
+  return Array.isArray(o) ? o : [];
+}
+async function aeFetchOrders(daysBack) {
+  const end = new Date();
+  const start = new Date(Date.now() - daysBack * 24 * 3600 * 1000);
+  const all = [];
+  const pageSize = 50;
+  for (let page = 1; page <= 20; page++) {
+    const resp = await aeCall('aliexpress.affiliate.order.list', {
+      start_time: aeFmtTime(start), end_time: aeFmtTime(end), page_no: page, page_size: pageSize
+    });
+    const orders = aeExtractOrderArray(resp);
+    for (const o of orders) all.push(o);
+    if (orders.length < pageSize) break;
+  }
+  return all;
+}
+function aeNum(v) {
+  const n = parseFloat(String(v == null ? '' : v).replace(/[^0-9.\-]/g, ''));
+  return isNaN(n) ? 0 : n;
+}
+// שם שדה תת־המעקב המדויק בתשובות order.list לא אומת מול מפתח אמיתי, לכן
+// מחפשים את קוד המשתמש בכמה שדות מועמדים, ובסוף סורקים כל ערך מחרוזתי
+// בהזמנה אחרי תבנית CB-xxxx של משתמש רשום. ה־JSON הגולמי נשמר לדיבוג.
+const AE_SUB_FIELDS = ['sub_id', 'subId', 'sub', 'aff_sub', 'affSub', 'sub_tracking', 'subTracking', 'custom_parameters', 'customParameters', 'tracking_id', 'trackingId', 'outer_id', 'outerId'];
+function aeRawSub(order) {
+  if (!order || typeof order !== 'object') return '';
+  for (const f of AE_SUB_FIELDS) {
+    const v = order[f];
+    if (typeof v === 'string' && v.trim()) return v.trim();
+    if (typeof v === 'number') return String(v);
+  }
+  return '';
+}
+function aeFindSubCode(order) {
+  if (!order || typeof order !== 'object') return '';
+  for (const f of AE_SUB_FIELDS) {
+    const v = order[f];
+    if (typeof v !== 'string' || !v.trim()) continue;
+    const direct = cbUserByCode(v);
+    if (direct) return direct.code;
+    const m = v.match(/CB-\d{3,}/i);
+    if (m) { const u = cbUserByCode(m[0]); if (u) return u.code; }
+  }
+  for (const v of Object.values(order)) {
+    if (typeof v !== 'string') continue;
+    const m = v.match(/CB-\d{3,}/i);
+    if (m) { const u = cbUserByCode(m[0]); if (u) return u.code; }
+  }
+  return '';
+}
+function aeOrderState(order) {
+  const s = String((order && (order.order_status || order.status)) || '').toLowerCase();
+  if (/invalid|refund|cancel|fail|closed|void/.test(s)) return 'invalid';
+  if (/confirm|complet|finish|deliver|receipt|success/.test(s)) return 'completed';
+  return 'pending';
+}
+function aeParseOrder(o) {
+  return {
+    orderId: String(o.order_id || o.orderId || o.order_number || o.id || ''),
+    paidAmount: aeNum(o.paid_amount != null ? o.paid_amount : (o.order_amount != null ? o.order_amount : o.total_amount)),
+    commission: aeNum(o.paid_commission != null ? o.paid_commission : (o.commission != null ? o.commission : o.estimated_commission)),
+    statusRaw: String(o.order_status || o.status || ''),
+    state: aeOrderState(o),
+    sub: aeRawSub(o)
+  };
+}
+let aeSyncRunning = false;
+async function aeSyncOrders() {
+  const summary = { configured: aeConfigured(), fetched: 0, credited: 0, updated: 0, removed: 0, unmatched: 0, error: null, at: now() };
+  if (!aeConfigured()) { summary.error = 'not_configured'; return summary; }
+  if (aeSyncRunning) { summary.error = 'already_running'; return summary; }
+  aeSyncRunning = true;
+  try {
+    const rawOrders = await aeFetchOrders(30);
+    summary.fetched = rawOrders.length;
+    // שמירת התשובה הגולמית בתיקיית הנתונים — לבדיקה ידנית של שמות השדות.
+    try {
+      const dir = path.join(DATA_DIR, 'cashback', 'ae-raw');
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(path.join(dir, 'orders-' + new Date().toISOString().replace(/[:.]/g, '-') + '.json'), JSON.stringify(rawOrders, null, 1));
+    } catch (e) { /* דיבוג בלבד — לא מפיל סנכרון */ }
+    const pct = cbSettings().cashbackPercent;
+    const records = cbAeOrders();
+    const unmatched = cbAeUnmatched();
+    for (const raw of rawOrders) {
+      const o = aeParseOrder(raw);
+      if (!o.orderId) continue;
+      let rec = records.find(r => r.orderId === o.orderId);
+      if (o.state === 'invalid') {
+        if (rec && rec.creditId) {
+          const cr = cbCredits().find(c => c.id === rec.creditId);
+          if (cr && cr.status !== 'cancelled') { cr.status = 'cancelled'; summary.removed++; }
+          rec.state = 'invalid'; rec.statusRaw = o.statusRaw; rec.updatedAt = now();
+        }
+        continue;
+      }
+      const code = aeFindSubCode(raw);
+      if (!code) {
+        const entry = { orderId: o.orderId, paidAmount: o.paidAmount, commission: o.commission, status: o.statusRaw, sub: o.sub, at: now() };
+        const ex = unmatched.find(u => u.orderId === o.orderId);
+        if (ex) Object.assign(ex, entry); else unmatched.push(entry);
+        summary.unmatched++;
+        continue;
+      }
+      if (!rec) {
+        const cr = { id: uid(), userCode: code, orderAmount: o.paidAmount, commission: o.commission, creditAmount: cbRound(o.commission * pct / 100), status: o.state === 'completed' ? 'available' : 'pending', source: 'api', orderId: o.orderId, createdAt: now() };
+        cbCredits().push(cr);
+        records.push({ orderId: o.orderId, userCode: code, creditId: cr.id, commission: o.commission, state: o.state, statusRaw: o.statusRaw, updatedAt: now() });
+        summary.credited++;
+      } else {
+        rec.statusRaw = o.statusRaw; rec.updatedAt = now();
+        if (o.state === 'completed' && rec.state !== 'completed') {
+          const cr = cbCredits().find(c => c.id === rec.creditId);
+          if (cr && cr.status === 'pending') { cr.status = 'available'; summary.updated++; }
+        }
+        rec.state = o.state;
+      }
+    }
+    if (unmatched.length > 20) unmatched.splice(0, unmatched.length - 20);
+    const st = cbAeSyncState();
+    st.lastSync = now();
+    st.lastResult = { fetched: summary.fetched, credited: summary.credited, updated: summary.updated, removed: summary.removed, unmatched: summary.unmatched, error: null };
+    cashbackStore.save();
+    return summary;
+  } catch (e) {
+    summary.error = String(e.code || e.message || 'ae_error').slice(0, 200);
+    const st = cbAeSyncState();
+    st.lastSync = now();
+    st.lastResult = { fetched: summary.fetched, credited: summary.credited, updated: summary.updated, removed: summary.removed, unmatched: summary.unmatched, error: summary.error };
+    try { cashbackStore.save(); } catch (_) {}
+    return summary;
+  } finally {
+    aeSyncRunning = false;
+  }
+}
+async function aeGenerateLink(url) {
+  const resp = await aeCall('aliexpress.affiliate.link.generate', { app_signature: 'AvrahamCashback', urls: url });
+  const found = [];
+  (function walk(x) {
+    if (!x) return;
+    if (typeof x === 'string') { if (/^https?:\/\/\S*aliexpress\S*$/i.test(x.trim())) found.push(x.trim()); return; }
+    if (Array.isArray(x)) { x.forEach(walk); return; }
+    if (typeof x === 'object') Object.values(x).forEach(walk);
+  })(resp);
+  return found[0] || '';
+}
+function cbAeStatusJson() {
+  const st = cbAeSyncState();
+  const configured = aeConfigured();
+  const lastError = st.lastResult && st.lastResult.error ? st.lastResult.error : null;
+  return {
+    ok: configured && !lastError,
+    configured,
+    error: configured ? (lastError || undefined) : 'not_configured',
+    lastSync: st.lastSync || 0,
+    lastResult: st.lastResult || null
+  };
+}
+
 const CB_ADMIN_HTML = `<!DOCTYPE html>
 <html lang="he" dir="rtl"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
@@ -3275,6 +3512,71 @@ button{font-size:18px;background:#2E7D32;color:#F5F5F5;border:none;cursor:pointe
 <button type="submit">שמור הגדרות</button>
 </form>
 </div>
+<div class="card">
+<h2 style="font-size:19px;margin-top:0">סוכן AliExpress API 🤖</h2>
+${aeConfigured()
+    ? '<p>ה־API <b>מוגדר</b> ✓ — המפתחות נמצאים בשרת, והסנכרון יכול לרוץ.</p>'
+    : '<p>ה־API <b>לא מוגדר</b> ✗ — חסרים משתני הסביבה AE_APP_KEY ו־AE_APP_SECRET ב־Render, והסנכרון לא ירוץ עד שיוגדרו.</p>'}
+${(() => { const st = cbAeSyncState(); return st.lastSync ? '<p class="small">סנכרון אחרון: ' + cbEscapeHtml(new Date(st.lastSync).toLocaleString('he-IL')) + (st.lastResult ? ' — נמצאו ' + cbEscapeHtml(st.lastResult.fetched) + ' הזמנות, זוכו ' + cbEscapeHtml(st.lastResult.credited) + ', עודכנו ' + cbEscapeHtml(st.lastResult.updated) + ', הוסרו ' + cbEscapeHtml(st.lastResult.removed) + ', לא משויכות ' + cbEscapeHtml(st.lastResult.unmatched) + (st.lastResult.error ? ', שגיאה: ' + cbEscapeHtml(st.lastResult.error) : '') : '') + '</p>' : '<p class="small">עדיין לא רץ סנכרון.</p>'; })()}
+<form method="POST" action="/cashback/setup/sync">
+<label>קוד ניהול:
+<input type="password" name="adminCode" autocomplete="off">
+</label>
+<button type="submit">סנכרן עכשיו מה־API</button>
+</form>
+<p class="small">הסנכרון מושך את הזמנות השותפים מ־30 הימים האחרונים ומזכה אוטומטית
+משתמש שהקוד שלו (CB-xxxx) מופיע בהזמנה. הזמנות בלי קוד נשמרות ברשימת
+הלא־משויכים בדף הניהול, לזיכוי ידני.</p>
+<form method="POST" action="/cashback/setup/linktest">
+<label>קוד ניהול:
+<input type="password" name="adminCode" autocomplete="off">
+</label>
+<label>קישור מוצר לבדיקת יצירת קישור שותפים:
+<input type="text" name="url" dir="ltr" placeholder="https://www.aliexpress.com/item/...">
+</label>
+<button type="submit">צור קישור שותפים (בדיקה)</button>
+</form>
+</div>
+</body></html>`;
+}
+function cbSetupSyncResultHtml(r) {
+  const err = r.error ? '<p class="err">הסנכרון לא הצליח: ' + cbEscapeHtml(r.error === 'not_configured' ? 'ה־API לא מוגדר בשרת (חסרים AE_APP_KEY / AE_APP_SECRET)' : r.error) + '</p>' : '';
+  return `<!DOCTYPE html>
+<html lang="he" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>תוצאת סנכרון — קאשבק</title>
+<style>
+body{font-family:Arial,sans-serif;background:#121212;color:#F5F5F5;margin:16px;line-height:1.6}
+.ok{color:#A5D6A7;font-size:24px}.err{color:#EF9A9A;font-size:20px}
+.card{background:#1A1A1A;border:1px solid #333;border-radius:10px;padding:14px;margin-top:12px;max-width:640px}
+a{color:#FFD54F}
+</style></head><body>
+<p class="ok">סנכרון הסתיים</p>
+${err}
+<div class="card">
+<p>הזמנות שנמצאו: ${cbEscapeHtml(r.fetched)}</p>
+<p>זיכויים חדשים: ${cbEscapeHtml(r.credited)}</p>
+<p>זיכויים שעברו לזמין (הזמנה הושלמה): ${cbEscapeHtml(r.updated)}</p>
+<p>זיכויים שהוסרו (הזמנה בוטלה/הוחזרה): ${cbEscapeHtml(r.removed)}</p>
+<p>הזמנות בלי שיוך למשתמש: ${cbEscapeHtml(r.unmatched)}</p>
+</div>
+<p><a href="/cashback/setup">חזרה לטופס ההגדרות</a></p>
+</body></html>`;
+}
+function cbSetupLinkResultHtml(link, errMsg) {
+  return `<!DOCTYPE html>
+<html lang="he" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>קישור שותפים — קאשבק</title>
+<style>
+body{font-family:Arial,sans-serif;background:#121212;color:#F5F5F5;margin:16px;line-height:1.6}
+.ok{color:#A5D6A7;font-size:24px}.err{color:#EF9A9A;font-size:20px}
+.card{background:#1A1A1A;border:1px solid #333;border-radius:10px;padding:14px;margin-top:12px;max-width:640px;word-break:break-all}
+a{color:#FFD54F}
+</style></head><body>
+${errMsg ? '<p class="err">יצירת הקישור לא הצליחה</p><div class="card"><p>' + cbEscapeHtml(errMsg) + '</p></div>'
+    : '<p class="ok">הקישור נוצר ✓</p><div class="card"><p dir="ltr">' + cbEscapeHtml(link) + '</p></div>'}
+<p><a href="/cashback/setup">חזרה לטופס ההגדרות</a></p>
 </body></html>`;
 }
 function cbSetupSavedHtml(s) {
@@ -3327,6 +3629,12 @@ async function handleCashback(req, res, url) {
       return sendJson(res, 200, Object.assign({ ok: true }, cbPublicConfig()));
     }
 
+    // מצב סוכן ה־API (1.9.3) — לניהול בלבד. לעולם לא כולל את הסוד.
+    if (req.method === 'GET' && p === '/cashback/api-status') {
+      if (!cbAdminOk(req, null, url)) return sendJson(res, 403, { error: 'קוד ניהול שגוי' });
+      return sendJson(res, 200, cbAeStatusJson());
+    }
+
     if (req.method === 'GET' && p === '/cashback/admin') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(CB_ADMIN_HTML);
@@ -3375,6 +3683,40 @@ async function handleCashback(req, res, url) {
       cashbackStore.save();
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(cbSetupSavedHtml(s));
+    }
+
+    // סנכרון ידני מה־API דרך טופס בלי JavaScript (1.9.3)
+    if (req.method === 'POST' && p === '/cashback/setup/sync') {
+      const form = cbParseForm(await readRawBody(req, MAX_BODY_CASHBACK));
+      if (!cbAdminOk(req, { adminCode: form.adminCode }, url)) {
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbSetupErrorHtml('קוד ניהול שגוי', 'הקוד שהוקלד לא נכון, והסנכרון לא רץ.'));
+      }
+      const result = await aeSyncOrders();
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(cbSetupSyncResultHtml(result));
+    }
+
+    // בדיקת יצירת קישור שותפים דרך ה־API, בטופס בלי JavaScript (1.9.3)
+    if (req.method === 'POST' && p === '/cashback/setup/linktest') {
+      const form = cbParseForm(await readRawBody(req, MAX_BODY_CASHBACK));
+      if (!cbAdminOk(req, { adminCode: form.adminCode }, url)) {
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbSetupErrorHtml('קוד ניהול שגוי', 'הקוד שהוקלד לא נכון.'));
+      }
+      const linkUrl = String(form.url || '').trim();
+      if (!/^https?:\/\//i.test(linkUrl) || linkUrl.length > 2000) {
+        res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbSetupLinkResultHtml('', 'הקישור לא תקין — צריך להתחיל ב־http.'));
+      }
+      try {
+        const link = await aeGenerateLink(linkUrl);
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbSetupLinkResultHtml(link, link ? '' : 'ה־API לא החזיר קישור. ייתכן שה־API לא מוגדר או שהקישור לא נתמך.'));
+      } catch (e) {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbSetupLinkResultHtml('', String(e.code || e.message || 'ae_error') === 'ae_not_configured' ? 'ה־API לא מוגדר בשרת (חסרים AE_APP_KEY / AE_APP_SECRET).' : String(e.message || 'ae_error').slice(0, 200)));
+      }
     }
 
     if (req.method === 'POST' && p === '/cashback/register') {
@@ -3435,7 +3777,28 @@ async function handleCashback(req, res, url) {
         .map(c => ({ id: c.id, userCode: c.userCode, userName: nameOf(c.userCode), orderAmount: c.orderAmount, commission: c.commission, creditAmount: c.creditAmount, createdAt: c.createdAt }));
       const pendingWithdrawals = cbWithdrawals().filter(w => w.status === 'pending')
         .map(w => ({ id: w.id, userCode: w.userCode, userName: nameOf(w.userCode), userPhone: phoneOf(w.userCode), amount: w.amount, method: w.method, createdAt: w.createdAt }));
-      return sendJson(res, 200, { ok: true, settings: cbSettings(), users, pendingCredits, pendingWithdrawals });
+      return sendJson(res, 200, { ok: true, settings: cbSettings(), users, pendingCredits, pendingWithdrawals, ae: Object.assign(cbAeStatusJson(), { unmatched: cbAeUnmatched(), unmatchedCount: cbAeUnmatched().length }) });
+    }
+
+    if (req.method === 'POST' && p === '/cashback/admin/ae-sync') {
+      const body = await readBody(req, MAX_BODY_CASHBACK);
+      if (!cbAdminOk(req, body, url)) return sendJson(res, 403, { error: 'קוד ניהול שגוי' });
+      const result = await aeSyncOrders();
+      return sendJson(res, 200, Object.assign({ ok: !result.error }, result));
+    }
+
+    if (req.method === 'POST' && p === '/cashback/admin/ae-link') {
+      const body = await readBody(req, MAX_BODY_CASHBACK);
+      if (!cbAdminOk(req, body, url)) return sendJson(res, 403, { error: 'קוד ניהול שגוי' });
+      const linkUrl = String(body.url || '').trim();
+      if (!/^https?:\/\//i.test(linkUrl) || linkUrl.length > 2000) return sendJson(res, 400, { error: 'קישור לא תקין' });
+      try {
+        const link = await aeGenerateLink(linkUrl);
+        if (!link) return sendJson(res, 502, { error: 'ה־API לא החזיר קישור' });
+        return sendJson(res, 200, { ok: true, link });
+      } catch (e) {
+        return sendJson(res, 502, { error: String(e.code || 'ae_error') });
+      }
     }
 
     if (req.method === 'POST' && p === '/cashback/admin/settings') {
@@ -3513,7 +3876,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.9.2',
+      version: '1.9.3',
       services: [
         { name: 'statusone', version: '1.8.0', basePath: '/' },
         { name: 'barber-queue', version: '1.0.0', basePath: '/api' },
@@ -3525,7 +3888,8 @@ const server = http.createServer(async (req, res) => {
         { name: 'recipes-ai', version: '1.0.0', basePath: '/recipes' },
         { name: 'gabai', version: '1.0.0', basePath: '/gabai' },
         { name: 'guard', version: '1.0.0', basePath: '/guard' },
-        { name: 'cashback', version: '1.0.0', basePath: '/cashback' }
+        { name: 'cashback', version: '1.1.0', basePath: '/cashback' },
+        { name: 'aeApiAgent', version: '1.0.0', basePath: '/cashback' }
       ],
       family: 'ok',
       links: 'ok',
@@ -3535,6 +3899,7 @@ const server = http.createServer(async (req, res) => {
       gabai: 'ok',
       guard: 'ok',
       cashback: 'ok',
+      aeApiAgent: (process.env.AE_APP_KEY && process.env.AE_APP_SECRET) ? 'ok' : 'not-configured',
       recipesAi: GEMINI_API_KEY ? 'ok' : 'not-configured',
       smsProvider: SMS_PROVIDER,
       ownerConfigured: !!(OWNER_PHONE && validPhone(OWNER_PHONE)),
@@ -3558,7 +3923,8 @@ const server = http.createServer(async (req, res) => {
 if (require.main === module) {
   server.listen(PORT, () => console.log('שרת משולב (StatusOne + תור לספר + מיקום משפחתי + קישורי AliExpress + שעון נוכחות + סוכן לקוחות + הזמנות שווארמה + מתכוני AI + הגבאי + השומר + קאשבק) — מאזין על פורט ' + server.address().port + ' (SMS: ' + SMS_PROVIDER + ', RecipesAI: ' + (GEMINI_API_KEY ? 'ok' : 'not-configured') + ')'));
 }
-module.exports = { server, cashbackStore, handleCashback, cbImportCsv, cbParseCsv, cbBalances, cbMapColumns, cbNormCode, statusStore, barberStore, familyStore, linksStore, attendanceStore, agentStore, shawarmaStore, recipesStore, gabaiStore, guardStore, handleGuard, haversineKm, guardAlertActive, GUARD_ALERT_TTL_MS, GUARD_COOLDOWN_MS, handleGabai, gabaiLineKey, gabaiPublicData, gabaiPublicView, gabaiStripAliyahLine, gabaiCheckAdmin, normalizePhone, validPhone, feedFor, viewsFor, STATUS_TTL_MS, isOwnerPhone, isOwnerUser, isAdminBlocked,
+module.exports = { server, cashbackStore, handleCashback, cbImportCsv, cbParseCsv, cbBalances, cbMapColumns, cbNormCode, aeCall, aeSign, aeSyncOrders, aeGenerateLink, aeFindSubCode, aeConfigured, cbAeStatusJson,
+  __setAeTransport: (fn) => { aeTransport = fn; }, statusStore, barberStore, familyStore, linksStore, attendanceStore, agentStore, shawarmaStore, recipesStore, gabaiStore, guardStore, handleGuard, haversineKm, guardAlertActive, GUARD_ALERT_TTL_MS, GUARD_COOLDOWN_MS, handleGabai, gabaiLineKey, gabaiPublicData, gabaiPublicView, gabaiStripAliyahLine, gabaiCheckAdmin, normalizePhone, validPhone, feedFor, viewsFor, STATUS_TTL_MS, isOwnerPhone, isOwnerUser, isAdminBlocked,
   handleRecipesAi, recipesUsedToday, recipesPromptText, recipesGeminiBody, RECIPES_DAILY_LIMIT,
   __setGeminiTransport: (fn) => { geminiTransport = fn; },
   normalizeFamilyCode, validFamilyCode, handleFamily, handleLinks, handleAttendance, handleAgent, handleShawarma, shPriceOrder, SHAWARMA_STATUSES, agentMatch, agentNorm, israelParts, attPair, attReport, validHttpUrl,

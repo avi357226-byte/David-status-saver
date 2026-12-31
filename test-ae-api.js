@@ -1,0 +1,169 @@
+// בדיקות לסוכן AliExpress Affiliate API (1.9.3) — בלי מפתח אמיתי:
+// transport מזויף מחליף את הקריאה ל־api-sg.aliexpress.com, והחתימה נבדקת
+// מול הסוד של הבדיקה. הרצה: node test-ae-api.js
+'use strict';
+const fs = require('fs');
+const os = require('os');
+const path = require('path');
+const crypto = require('crypto');
+
+let pass = 0, fail = 0;
+function check(name, ok, extra) {
+  if (ok) { pass++; console.log('  ✓ ' + name); }
+  else { fail++; console.log('  ✗ FAIL: ' + name + (extra ? ' — ' + extra : '')); }
+}
+
+const SECRET_TEST = 'test-ae-secret-abcdef';
+function freshServer(dataDir, withKeys) {
+  for (const k of Object.keys(require.cache)) delete require.cache[k];
+  process.env.DATA_DIR = dataDir;
+  process.env.CASHBACK_ADMIN_CODE = 'test-admin';
+  delete process.env.NODE_ENV;
+  delete process.env.GEMINI_API_KEY;
+  if (withKeys) { process.env.AE_APP_KEY = '12345678'; process.env.AE_APP_SECRET = SECRET_TEST; }
+  else { delete process.env.AE_APP_KEY; delete process.env.AE_APP_SECRET; }
+  return require('./server.js');
+}
+async function listen(mod) {
+  await new Promise(r => mod.server.listen(0, '127.0.0.1', r));
+  return 'http://127.0.0.1:' + mod.server.address().port;
+}
+async function close(mod) { await new Promise(r => mod.server.close(r)); }
+async function post(base, p, obj, headers) {
+  const res = await fetch(base + p, { method: 'POST', headers: Object.assign({ 'Content-Type': 'application/json' }, headers || {}), body: JSON.stringify(obj) });
+  let json = null; try { json = await res.json(); } catch (e) {}
+  return { status: res.status, json, text: JSON.stringify(json || {}) };
+}
+async function get(base, p, headers) {
+  const res = await fetch(base + p, { headers: headers || {} });
+  let json = null; try { json = await res.json(); } catch (e) {}
+  return { status: res.status, json };
+}
+async function getText(base, p) {
+  const res = await fetch(base + p);
+  return { status: res.status, text: await res.text() };
+}
+async function postForm(base, p, fields) {
+  const res = await fetch(base + p, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams(fields).toString()
+  });
+  return { status: res.status, text: await res.text() };
+}
+const ADMIN = { 'x-cashback-admin': 'test-admin' };
+
+function orderListResponse(orders) {
+  return JSON.stringify({
+    aliexpress_affiliate_order_list_response: {
+      resp_result: { resp_code: 200, resp_msg: 'success', result: { current_page_no: 1, total_record_count: orders.length, orders: { order: orders } } }
+    }
+  });
+}
+
+(async () => {
+  // ---------- חלק א: בלי מפתחות — "לא מוגדר", שום קריסה ----------
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ae-test-a-'));
+    const mod = freshServer(dir, false);
+    const base = await listen(mod);
+    try {
+      let r = await get(base, '/health');
+      check('health 1.9.3 + aeApiAgent not-configured', r.json.version === '1.9.3' && r.json.aeApiAgent === 'not-configured' && r.json.services.some(s => s.name === 'aeApiAgent'));
+      r = await get(base, '/cashback/api-status?admin=test-admin');
+      check('api-status בלי מפתחות: configured=false', r.status === 200 && r.json.configured === false && r.json.error === 'not_configured' && r.json.ok === false, JSON.stringify(r.json));
+      r = await get(base, '/cashback/api-status');
+      check('api-status בלי קוד ניהול → 403', r.status === 403);
+      const page = await getText(base, '/cashback/setup');
+      check('דף setup מראה API לא מוגדר', page.text.includes('לא מוגדר') && page.text.includes('/cashback/setup/sync'));
+      const syncPage = await postForm(base, '/cashback/setup/sync', { adminCode: 'test-admin' });
+      check('sync בלי מפתחות → דף תוצאה עם שגיאת הגדרה', syncPage.status === 200 && syncPage.text.includes('not_configured') === false && syncPage.text.includes('לא מוגדר בשרת'), syncPage.text.slice(0, 200));
+      r = await get(base, '/cashback/config');
+      check('config קיים כרגיל', r.status === 200 && r.json.ok === true);
+    } finally { await close(mod); }
+  }
+
+  // ---------- חלק ב: עם מפתחות דמה + transport מזויף ----------
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'ae-test-b-'));
+    const mod = freshServer(dir, true);
+    const base = await listen(mod);
+    try {
+      // משתמש רשום → CB-1001
+      let r = await post(base, '/cashback/register', { name: 'בודק', phone: '0501234567' });
+      const code = r.json.user.code, token = r.json.token;
+      check('נרשם CB-1001', code === 'CB-1001', JSON.stringify(r.json));
+
+      let signOk = true, sawMethods = [];
+      let phase = 1;
+      mod.__setAeTransport(async (url, bodyStr) => {
+        const params = Object.fromEntries(new URLSearchParams(bodyStr));
+        sawMethods.push(params.method);
+        // אימות חתימה: בנייה מחדש לפי הפרוטוקול
+        const sign = params.sign; delete params.sign;
+        let baseStr = '';
+        for (const k of Object.keys(params).sort()) baseStr += k + params[k];
+        const expect = crypto.createHmac('sha256', SECRET_TEST).update(baseStr).digest('hex').toUpperCase();
+        if (expect !== sign) signOk = false;
+        if (params.method === 'aliexpress.affiliate.link.generate') {
+          return JSON.stringify({ aliexpress_affiliate_link_generate_response: { resp_result: { resp_code: 200, result: { promotion_links: { promotion_link: [{ promotion_link: 'https://s.click.aliexpress.com/e/_test123', source_value: params.urls }] } } } } });
+        }
+        if (phase === 1) {
+          return orderListResponse([
+            { order_id: 'A1', order_amount: '40.00', estimated_commission: 10, order_status: 'Wait buyer accept', sub_id: 'CB-1001' },
+            { order_id: 'A2', order_amount: '80.00', paid_commission: 20, order_status: 'Buyer confirmed receipt', sub_id: 'CB-1001' },
+            { order_id: 'A3', order_amount: '15.00', estimated_commission: 3, order_status: 'Wait buyer accept' },
+            { order_id: 'A4', order_amount: '99.00', estimated_commission: 9, order_status: 'Invalid', sub_id: 'CB-1001' }
+          ]);
+        }
+        // phase 2: A1 הושלמה, A2 הוחזרה
+        return orderListResponse([
+          { order_id: 'A1', order_amount: '40.00', estimated_commission: 10, order_status: 'Completed', sub_id: 'CB-1001' },
+          { order_id: 'A2', order_amount: '80.00', paid_commission: 20, order_status: 'Invalid', sub_id: 'CB-1001' }
+        ]);
+      });
+
+      r = await get(base, '/cashback/api-status?admin=test-admin');
+      check('api-status עם מפתחות: configured=true', r.json.configured === true && r.json.ok === true, JSON.stringify(r.json));
+      check('api-status לא מכיל את הסוד', !JSON.stringify(r.json).includes(SECRET_TEST));
+
+      r = await post(base, '/cashback/admin/ae-sync', {}, ADMIN);
+      check('sync1: fetched=4 credited=2 unmatched=1', r.json.fetched === 4 && r.json.credited === 2 && r.json.unmatched === 1, JSON.stringify(r.json));
+      check('חתימת HMAC תקינה בכל הקריאות', signOk);
+      check('נקראה order.list', sawMethods.includes('aliexpress.affiliate.order.list'));
+
+      r = await get(base, '/cashback/me?code=' + code + '&token=' + token);
+      check('יתרות אחרי sync1: ממתין 5, זמין 10', r.json.balances.pending === 5 && r.json.balances.available === 10, JSON.stringify(r.json.balances));
+
+      r = await post(base, '/cashback/admin/ae-sync', {}, ADMIN);
+      check('sync חוזר על אותם נתונים: בלי זיכוי כפול', r.json.credited === 0, JSON.stringify(r.json));
+      r = await get(base, '/cashback/me?code=' + code + '&token=' + token);
+      check('יתרות לא השתנו בסנכרון חוזר', r.json.balances.pending === 5 && r.json.balances.available === 10, JSON.stringify(r.json.balances));
+
+      phase = 2;
+      r = await post(base, '/cashback/admin/ae-sync', {}, ADMIN);
+      check('sync2: updated=1 removed=1', r.json.updated === 1 && r.json.removed === 1, JSON.stringify(r.json));
+      r = await get(base, '/cashback/me?code=' + code + '&token=' + token);
+      check('יתרות אחרי sync2: ממתין 0, זמין 5', r.json.balances.pending === 0 && r.json.balances.available === 5, JSON.stringify(r.json.balances));
+
+      r = await get(base, '/cashback/admin/data', ADMIN);
+      check('admin/data: לא־משויכים מכיל את A3', r.json.ae && r.json.ae.unmatched.some(u => u.orderId === 'A3'), JSON.stringify(r.json.ae && r.json.ae.unmatched));
+      check('admin/data לא מכיל את הסוד', !JSON.stringify(r.json).includes(SECRET_TEST));
+
+      r = await post(base, '/cashback/admin/ae-link', { url: 'https://www.aliexpress.com/item/123.html' }, ADMIN);
+      check('ae-link מחזיר קישור שותפים', r.status === 200 && r.json.link === 'https://s.click.aliexpress.com/e/_test123', JSON.stringify(r.json));
+
+      r = await get(base, '/cashback/api-status?admin=test-admin');
+      check('api-status אחרי sync: lastSync>0 בלי שגיאה', r.json.lastSync > 0 && r.json.ok === true && r.json.lastResult && r.json.lastResult.fetched === 2, JSON.stringify(r.json));
+
+      const rawDir = path.join(dir, 'cashback', 'ae-raw');
+      check('JSON גולמי נשמר לדיבוג', fs.existsSync(rawDir) && fs.readdirSync(rawDir).length >= 1);
+
+      const page = await getText(base, '/cashback/setup');
+      check('דף setup מראה API מוגדר + סנכרון אחרון', page.text.includes('מוגדר') && page.text.includes('סנכרון אחרון'));
+    } finally { await close(mod); }
+  }
+
+  console.log('\nתוצאה: ' + pass + ' עברו, ' + fail + ' נכשלו');
+  process.exit(fail ? 1 : 0);
+})().catch(e => { console.error(e); process.exit(1); });
