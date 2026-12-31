@@ -46,7 +46,7 @@ async function get(base, p) {
   try {
     // גרסת השרת
     const health = await get(base, '/health');
-    check('health version 1.9.1', health.json && health.json.version === '1.9.1',
+    check('health version 1.9.2', health.json && health.json.version === '1.9.2',
       health.json && health.json.version);
     check('health attendance ok', health.json && health.json.attendance === 'ok');
 

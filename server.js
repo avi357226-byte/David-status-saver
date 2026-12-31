@@ -2982,6 +2982,8 @@ async function handleGuard(req, res, url) {
 // ⚠️ שיוך קנייה למשתמש תלוי בכך ש־AliExpress מכבדת את פרמטר af ומציגה אותו
 // בדוחות — מאומת רק בקניית בדיקה אמיתית. אין אימות SMS: מי שיודע קוד+טוקן
 // של אחר רואה את יתרותיו (אותה מגבלת מצב־בדיקה כמו שאר השירותים).
+// חדש ב־1.9.2: דף הגדרות פשוט בלי JavaScript (GET /cashback/setup +
+// POST /cashback/setup/save) — כי בדפדפן של דוד כפתורי דף הניהול לא הגיבו.
 // חדש ב־1.9.1: קישור השותפים של דוד + שם פרמטר המעקב נשמרים בהגדרות השרת
 // (דוד מגדיר אותם בדף הניהול), והאפליקציות מושכות אותם מ־GET /cashback/config —
 // כך כל משתמש מקבל את הקישור, לא רק המכשיר שבו דוד הדביק אותו מקומית.
@@ -3215,6 +3217,103 @@ async function pay(id){
 document.getElementById('admin').value = localStorage.getItem('cbAdmin') || '';
 </script></body></html>`;
 
+// ---------- דף הגדרות פשוט בלי JavaScript (חדש ב־1.9.2) ----------
+// בדפדפן של דוד (שיאומי) ה־JavaScript של דף הניהול לא רץ, והכפתורים לא
+// הגיבו בכלל. הדף הזה הוא טופס HTML רגיל: הדפדפן שולח, השרת שומר ומחזיר
+// דף אישור — בלי שום script. הנתיבים: GET /cashback/setup (הטופס),
+// POST /cashback/setup/save (השמירה, גוף x-www-form-urlencoded).
+function cbEscapeHtml(s) {
+  return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+}
+function readRawBody(req, maxBody) {
+  return new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on('data', c => { size += c.length; if (size > maxBody) { reject(new Error('too_large')); req.destroy(); } else chunks.push(c); });
+    req.on('end', () => resolve(Buffer.concat(chunks).toString('utf8')));
+    req.on('error', reject);
+  });
+}
+function cbParseForm(raw) {
+  const out = {};
+  const params = new URLSearchParams(String(raw || ''));
+  for (const [k, v] of params) out[k] = v;
+  return out;
+}
+function cbSetupPageHtml(s) {
+  return `<!DOCTYPE html>
+<html lang="he" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>הגדרות קאשבק — דוד</title>
+<style>
+body{font-family:Arial,sans-serif;background:#121212;color:#F5F5F5;margin:16px;line-height:1.6}
+h1{font-size:22px}
+.card{background:#1A1A1A;border:1px solid #333;border-radius:10px;padding:14px;margin-top:12px;max-width:640px}
+label{display:block;margin-top:12px}
+input{font-size:16px;padding:10px;margin-top:4px;border-radius:8px;border:1px solid #444;background:#1E1E1E;color:#F5F5F5;width:96%}
+button{font-size:18px;background:#2E7D32;color:#F5F5F5;border:none;cursor:pointer;padding:12px 22px;border-radius:8px;margin-top:18px}
+.small{color:#BDBDBD;font-size:14px}
+</style></head><body>
+<h1>הגדרות קאשבק 💸</h1>
+<p>דף הגדרות פשוט: ממלאים את קוד הניהול ואת קישור השותפים מ־AliExpress,
+לוחצים על כפתור השמירה בתחתית, ומקבלים אישור. שדה שמשאירים ריק לא משנה
+את מה שכבר שמור.</p>
+<div class="card">
+<form method="POST" action="/cashback/setup/save">
+<label>קוד ניהול:
+<input type="password" name="adminCode" autocomplete="off">
+</label>
+<label>קישור שותפים לדוגמה (מ־AliExpress Portals):
+<input type="text" name="affiliateLink" dir="ltr" value="${cbEscapeHtml(s.affiliateLink || '')}">
+</label>
+<label>שם פרמטר מעקב:
+<input type="text" name="trackingParam" dir="ltr" value="${cbEscapeHtml(s.trackingParam || 'af')}">
+</label>
+<p class="small">הפרמטר הרשמי של AliExpress הוא af — לא חייבים לשנות.</p>
+<label>אחוז החזר למשתמש מהעמלה (0–100):
+<input type="number" name="percent" min="0" max="100" step="1" value="${cbEscapeHtml(s.cashbackPercent)}">
+</label>
+<button type="submit">שמור הגדרות</button>
+</form>
+</div>
+</body></html>`;
+}
+function cbSetupSavedHtml(s) {
+  const link = String(s.affiliateLink || '').trim();
+  return `<!DOCTYPE html>
+<html lang="he" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>נשמר — הגדרות קאשבק</title>
+<style>
+body{font-family:Arial,sans-serif;background:#121212;color:#F5F5F5;margin:16px;line-height:1.6}
+.ok{color:#A5D6A7;font-size:24px}
+.card{background:#1A1A1A;border:1px solid #333;border-radius:10px;padding:14px;margin-top:12px;max-width:640px;word-break:break-all}
+a{color:#FFD54F}
+</style></head><body>
+<p class="ok">נשמר ✓</p>
+<div class="card">
+<p>קישור השותפים שנשמר:<br><span dir="ltr">${link ? cbEscapeHtml(link) : '(עדיין לא הוגדר קישור)'}</span></p>
+<p>אחוז החזר למשתמש: ${cbEscapeHtml(s.cashbackPercent)}%</p>
+<p>שם פרמטר מעקב: <span dir="ltr">${cbEscapeHtml(s.trackingParam)}</span></p>
+</div>
+<p><a href="/cashback/setup">חזרה לטופס ההגדרות</a></p>
+</body></html>`;
+}
+function cbSetupErrorHtml(title, msg) {
+  return `<!DOCTYPE html>
+<html lang="he" dir="rtl"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>${cbEscapeHtml(title)} — הגדרות קאשבק</title>
+<style>
+body{font-family:Arial,sans-serif;background:#121212;color:#F5F5F5;margin:16px;line-height:1.6}
+.err{color:#EF9A9A;font-size:22px}
+a{color:#FFD54F}
+</style></head><body>
+<p class="err">${cbEscapeHtml(title)}</p>
+<p>${cbEscapeHtml(msg)}</p>
+<p><a href="/cashback/setup">חזרה לטופס ההגדרות</a></p>
+</body></html>`;
+}
+
 async function handleCashback(req, res, url) {
   const p = url.pathname;
   try {
@@ -3231,6 +3330,51 @@ async function handleCashback(req, res, url) {
     if (req.method === 'GET' && p === '/cashback/admin') {
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(CB_ADMIN_HTML);
+    }
+
+    // דף הגדרות פשוט בלי JavaScript (1.9.2) — טופס HTML רגיל, לא נוגע בדף הניהול.
+    if (req.method === 'GET' && p === '/cashback/setup') {
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(cbSetupPageHtml(cbSettings()));
+    }
+
+    if (req.method === 'POST' && p === '/cashback/setup/save') {
+      const form = cbParseForm(await readRawBody(req, MAX_BODY_CASHBACK));
+      if (!cbAdminOk(req, { adminCode: form.adminCode }, url)) {
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbSetupErrorHtml('קוד ניהול שגוי', 'הקוד שהוקלד לא נכון, וההגדרות לא השתנו.'));
+      }
+      const s = cbSettings();
+      // אותה ולידציה של /cashback/admin/settings, אבל מעדכנים רק שדות
+      // שנשלחו ולא ריקים — שדה ריק בטופס לא מוחק ערך שכבר שמור.
+      const link = String(form.affiliateLink || '').trim();
+      if (link) {
+        if (!/^https?:\/\//i.test(link) || link.length > 2000) {
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+          return res.end(cbSetupErrorHtml('קישור לא תקין', 'קישור השותפים צריך להתחיל ב־http. ההגדרות לא השתנו.'));
+        }
+        s.affiliateLink = link;
+      }
+      const tp = String(form.trackingParam || '').trim();
+      if (tp) {
+        if (!/^[A-Za-z0-9_\-]{1,30}$/.test(tp)) {
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+          return res.end(cbSetupErrorHtml('שם פרמטר לא תקין', 'שם פרמטר המעקב יכול להכיל רק אותיות באנגלית, ספרות, קו תחתון ומקף. ההגדרות לא השתנו.'));
+        }
+        s.trackingParam = tp;
+      }
+      const pctRaw = String(form.percent || '').trim();
+      if (pctRaw) {
+        const pct = Number(pctRaw);
+        if (isNaN(pct) || pct < 0 || pct > 100) {
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+          return res.end(cbSetupErrorHtml('אחוז לא תקין', 'אחוז ההחזר צריך להיות מספר בין 0 ל־100. ההגדרות לא השתנו.'));
+        }
+        s.cashbackPercent = pct;
+      }
+      cashbackStore.save();
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(cbSetupSavedHtml(s));
     }
 
     if (req.method === 'POST' && p === '/cashback/register') {
@@ -3369,7 +3513,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.9.1',
+      version: '1.9.2',
       services: [
         { name: 'statusone', version: '1.8.0', basePath: '/' },
         { name: 'barber-queue', version: '1.0.0', basePath: '/api' },

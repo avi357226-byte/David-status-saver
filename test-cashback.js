@@ -34,6 +34,18 @@ async function get(base, p, headers) {
   let json = null; try { json = await res.json(); } catch (e) {}
   return { status: res.status, json };
 }
+async function getText(base, p) {
+  const res = await fetch(base + p);
+  return { status: res.status, text: await res.text() };
+}
+async function postForm(base, p, fields) {
+  const res = await fetch(base + p, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+    body: new URLSearchParams(fields).toString()
+  });
+  return { status: res.status, text: await res.text() };
+}
 const ADMIN = { 'x-cashback-admin': 'test-admin' };
 const BADADMIN = { 'x-cashback-admin': 'wrong' };
 
@@ -46,7 +58,7 @@ const BADADMIN = { 'x-cashback-admin': 'wrong' };
     let r = await get(base, '/cashback/ping');
     check('ping ok', r.status === 200 && r.json.ok === true && r.json.cashback === 'ok');
     r = await get(base, '/health');
-    check('health כולל cashback', r.json.cashback === 'ok' && r.json.version === '1.9.1' && r.json.services.some(s => s.name === 'cashback'));
+    check('health כולל cashback', r.json.cashback === 'ok' && r.json.version === '1.9.2' && r.json.services.some(s => s.name === 'cashback'));
 
     // הרשמה
     r = await post(base, '/cashback/register', { name: 'ישראל כהן', phone: '0501234567' });
@@ -159,6 +171,35 @@ const BADADMIN = { 'x-cashback-admin': 'wrong' };
     const html = await page.text();
     check('דף ניהול HTML', page.status === 200 && html.includes('ניהול קאשבק'));
     check('דף ניהול כולל שדות קישור שותפים ופרמטר', html.includes('id="affLink"') && html.includes('id="trackParam"'));
+
+    // ----- דף הגדרות בלי JavaScript (1.9.2): /cashback/setup -----
+    // מצב נוכחי בשלב זה: אחוז 40, קישור _oFq8Zt2, פרמטר aff_sub.
+    let pg = await getText(base, '/cashback/setup');
+    check('דף setup נטען עם טופס POST', pg.status === 200 && pg.text.includes('<form') && pg.text.includes('action="/cashback/setup/save"'), 'status=' + pg.status);
+    check('דף setup בלי script בכלל', !pg.text.includes('<script'));
+    check('דף setup עם ערכים נוכחיים (אחוז 40, פרמטר aff_sub)', pg.text.includes('value="40"') && pg.text.includes('value="aff_sub"'));
+    // קוד שגוי → 403, שום דבר לא משתנה
+    let sv = await postForm(base, '/cashback/setup/save', { adminCode: 'wrong', affiliateLink: 'https://example.com/should-not-save', percent: '99' });
+    check('setup/save עם קוד שגוי → 403 ודף שגיאה', sv.status === 403 && sv.text.includes('קוד ניהול שגוי'), 'status=' + sv.status);
+    r = await get(base, '/cashback/config');
+    check('אחרי קוד שגוי ב־setup ה־config לא השתנה', r.json.affiliateLink === 'https://s.click.aliexpress.com/e/_oFq8Zt2' && r.json.trackingParam === 'aff_sub');
+    // שמירה תקינה: קישור חדש + אחוז 60, פרמטר ריק → לא משתנה
+    sv = await postForm(base, '/cashback/setup/save', { adminCode: 'test-admin', affiliateLink: 'https://s.click.aliexpress.com/e/_SETUP1', trackingParam: '', percent: '60' });
+    check('setup/save תקין → דף אישור נשמר', sv.status === 200 && sv.text.includes('נשמר'), 'status=' + sv.status);
+    r = await get(base, '/cashback/config');
+    check('config אחרי setup: קישור חדש, פרמטר ריק לא שינה', r.json.affiliateLink === 'https://s.click.aliexpress.com/e/_SETUP1' && r.json.trackingParam === 'aff_sub', JSON.stringify(r.json));
+    r = await get(base, '/cashback/admin/data', ADMIN);
+    check('אחוז התעדכן דרך setup ל־60', r.json.settings.cashbackPercent === 60, JSON.stringify(r.json.settings));
+    // שדות ריקים לא מוחקים ערכים קיימים
+    sv = await postForm(base, '/cashback/setup/save', { adminCode: 'test-admin', affiliateLink: '', trackingParam: '', percent: '' });
+    check('setup/save עם שדות ריקים → נשמר בלי שינוי', sv.status === 200 && sv.text.includes('נשמר'));
+    r = await get(base, '/cashback/config');
+    check('שדה קישור ריק לא מחק את הקישור', r.json.affiliateLink === 'https://s.click.aliexpress.com/e/_SETUP1');
+    // ולידציה: קישור בלי http נדחה גם ב־setup
+    sv = await postForm(base, '/cashback/setup/save', { adminCode: 'test-admin', affiliateLink: 'aliexpress.com/item' });
+    check('setup/save קישור בלי http → 400', sv.status === 400, 'status=' + sv.status);
+    r = await get(base, '/cashback/config');
+    check('אחרי קישור פסול ב־setup הקישור נשאר', r.json.affiliateLink === 'https://s.click.aliexpress.com/e/_SETUP1');
 
     // יחידה: מפרק CSV עם מירכאות ופסיק בתוך שדה
     const rows = mod.cbParseCsv('af,note,commission\n"CB-1001","a,b",12.5');
