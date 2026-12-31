@@ -59,7 +59,7 @@ const BADADMIN = { 'x-cashback-admin': 'wrong' };
     let r = await get(base, '/cashback/ping');
     check('ping ok', r.status === 200 && r.json.ok === true && r.json.cashback === 'ok');
     r = await get(base, '/health');
-    check('health כולל cashback', r.json.cashback === 'ok' && r.json.version === '1.10.6' && r.json.services.some(s => s.name === 'cashback') && r.json.services.some(s => s.name === 'aeApiAgent'));
+    check('health כולל cashback', r.json.cashback === 'ok' && r.json.version === '1.10.7' && r.json.services.some(s => s.name === 'cashback') && r.json.services.some(s => s.name === 'aeApiAgent'));
 
     // הרשמה
     r = await post(base, '/cashback/register', { name: 'ישראל כהן', phone: '0501234567' });

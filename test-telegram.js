@@ -89,7 +89,7 @@ function orderListResponse(orders) {
     const base = await listen(mod);
     try {
       let r = await get(base, '/health');
-      check('health 1.10.6 + telegramBot not-configured', r.json.version === '1.10.6' && r.json.telegramBot === 'not-configured' && r.json.services.some(s => s.name === 'telegramBot'), JSON.stringify(r.json.version) + '/' + r.json.telegramBot);
+      check('health 1.10.7 + telegramBot not-configured', r.json.version === '1.10.7' && r.json.telegramBot === 'not-configured' && r.json.services.some(s => s.name === 'telegramBot'), JSON.stringify(r.json.version) + '/' + r.json.telegramBot);
       r = await get(base, '/cashback/telegram-status');
       check('telegram-status בלי קוד ניהול → 403', r.status === 403);
       r = await get(base, '/cashback/telegram-status?admin=test-admin');
@@ -158,10 +158,15 @@ function orderListResponse(orders) {
       check('webhook מבצע: פורסם בקבוצה עם כותרת ומחיר', g2.length === 1 && g2[0].payload.text.includes('כותרת מבצע') && g2[0].payload.text.includes('$5.50') && g2[0].payload.text.includes('_saved1'), JSON.stringify(calls));
       check('webhook מבצע: אישור "פורסם ✓" לבעלים', o2.length === 1 && o2[0].payload.text.includes('פורסם ✓'), JSON.stringify(calls));
 
-      // webhook: משתמש לא מוכר שולח קישור → מתעלמים, אין פרסום
+      // webhook: משתמש לא מוכר שולח קישור → עד 1.10.6 הבוט התעלם מזרים
+      // לגמרי. מ־1.10.7 ההתנהגות השתנתה בכוונה (חיבור חשבון לכל משתמש):
+      // הזר מקבל תשובה פרטית אחת "חבר קודם את החשבון" — ועדיין שום
+      // פרסום בקבוצה ושום הודעה לבעלים. כיסוי מלא: חלק יא.
       calls.length = 0;
       await webhook(base, { update_id: 3, message: { message_id: 3, date: 3, chat: { id: 999, type: 'private' }, from: { id: 999 }, text: 'https://www.aliexpress.com/item/1.html' } });
-      check('webhook מזר לא מוכר: שום שליחה', calls.length === 0, JSON.stringify(calls));
+      const s999 = sendsTo(calls, '999');
+      check('webhook מזר לא מוכר: תשובת "חבר קודם" פרטית בלבד', s999.length === 1 && s999[0].payload.text.includes('כדי לקבל קאשבק') && calls.length === 1, JSON.stringify(calls));
+      check('webhook מזר לא מוכר: שום פרסום בקבוצה', sendsTo(calls, '-100111222').length === 0 && photosTo(calls, '-100111222').length === 0, JSON.stringify(calls));
 
       // התראה על בקשת משיכה: רישום → זיכוי CSV → אישור → משיכה
       r = await post(base, '/cashback/register', { name: 'ישראל ישראלי', phone: '0501234567' });
@@ -1067,6 +1072,110 @@ function orderListResponse(orders) {
       await mod.tgPostDeal({ url: 'https://www.aliexpress.com/item/100500111.html', title: 'Wireless Bluetooth Earbuds Pro', price: '$15.99', productId: '100500111' });
       const tx = sendsTo(calls, '-100222333');
       check('חלק י: בלי מפתח — הפרסום באנגלית ובלי קריאת Gemini', tx.length === 1 && tx[0].payload.text.includes('Wireless Bluetooth Earbuds Pro') && geminiCalls === 0, JSON.stringify(calls.map(c => c.method)));
+    } finally { await close(mod); }
+  }
+
+  // ---------- חלק יא: חיבור חשבון קאשבק לבוט (1.10.7) ----------
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-k-'));
+    const mod = freshServer(dir, { token: true, groupId: '-100111222', ownerId: '555', aeKeys: true });
+    const calls = [];
+    mod.__setTgTransport(fakeTg(calls));
+    mod.__setAeTransport(async (url, bodyStr) => {
+      const params = Object.fromEntries(new URLSearchParams(bodyStr));
+      if (params.method === 'aliexpress.affiliate.link.generate') {
+        return JSON.stringify({ aliexpress_affiliate_link_generate_response: { resp_result: { resp_code: 200, result: { promotion_links: { promotion_link: [{ promotion_link: 'https://s.click.aliexpress.com/e/_apiLink', source_value: params.urls }] } } } } });
+      }
+      if (params.method === 'aliexpress.affiliate.product.query') {
+        return JSON.stringify({ aliexpress_affiliate_product_query_response: { resp_result: { resp_code: 200, resp_msg: 'success', result: { current_page_no: 1, current_record_count: 1, total_record_count: 1, products: { product: [{ product_id: 100500111, product_title: 'אוזניות בלוטות אלחוטיות', product_detail_url: 'https://www.aliexpress.com/item/100500111.html', target_sale_price: '15.99', target_sale_price_currency: 'USD', product_main_image_url: 'https://ae01.alicdn.com/kf/test.jpg' }] } } } } });
+      }
+      return orderListResponse([]);
+    });
+    const base = await listen(mod);
+    try {
+      let r = await post(base, '/cashback/register', { name: 'משתמש ראשון', phone: '0501111111' });
+      const code1 = r.json.user.code;
+      r = await post(base, '/cashback/register', { name: 'משתמש שני', phone: '0502222222' });
+      const code2 = r.json.user.code;
+      check('חלק יא: נרשמו CB-1001 ו־CB-1002', code1 === 'CB-1001' && code2 === 'CB-1002', code1 + '/' + code2);
+      const msg = (uid, text, id) => ({ update_id: id, message: { message_id: id, date: id, chat: { id: uid, type: 'private' }, from: { id: uid }, text } });
+
+      // /start ממשתמש רגיל — הסבר על החיבור, לא טקסט הבעלים
+      calls.length = 0;
+      await webhook(base, msg(888, '/start', 1));
+      const st = sendsTo(calls, '888');
+      check('חלק יא: /start של משתמש רגיל — הסבר חיבור', st.length === 1 && st[0].payload.text.includes('הקוד האישי שלך') && st[0].payload.text.includes('/shop') && !st[0].payload.text.includes('המזהה שלך'), JSON.stringify(calls));
+
+      // קוד לא קיים → שגיאה ידידותית, לא נשמר כלום
+      calls.length = 0;
+      await webhook(base, msg(888, 'CB-9999', 2));
+      const e1 = sendsTo(calls, '888');
+      check('חלק יא: קוד לא קיים — הודעת שגיאה', e1.length === 1 && e1[0].payload.text.includes('לא מצאתי קוד כזה'), JSON.stringify(calls));
+      check('חלק יא: קוד לא קיים — לא נשמר חיבור', mod.tgLinkedCode('888') === '' && Object.keys(mod.cashbackStore.data.telegramLinks || {}).length === 0, JSON.stringify(mod.cashbackStore.data.telegramLinks));
+
+      // /link עם קוד תקין → אישור + שמירה
+      calls.length = 0;
+      await webhook(base, msg(888, '/link CB-1001', 3));
+      const c1 = sendsTo(calls, '888');
+      check('חלק יא: /link תקין — אישור חיבור', c1.length === 1 && c1[0].payload.text.includes('החשבון חובר ✓') && c1[0].payload.text.includes('/shop'), JSON.stringify(calls));
+      check('חלק יא: החיבור נשמר ב־store', mod.tgLinkedCode('888') === 'CB-1001' && mod.cashbackStore.data.telegramLinks['888'] === 'CB-1001', JSON.stringify(mod.cashbackStore.data.telegramLinks));
+
+      // קישור ממשתמש לא מחובר → "חבר קודם", בלי פרסום
+      calls.length = 0;
+      await webhook(base, msg(777, 'https://www.aliexpress.com/item/100500111.html', 4));
+      const lf = sendsTo(calls, '777');
+      check('חלק יא: לא מחובר + קישור — תשובת "חבר קודם"', lf.length === 1 && lf[0].payload.text.includes('כדי לקבל קאשבק') && lf[0].payload.text.includes('CB-1001'), JSON.stringify(calls));
+      check('חלק יא: לא מחובר + קישור — שום פרסום בקבוצה', sendsTo(calls, '-100111222').length === 0 && photosTo(calls, '-100111222').length === 0, JSON.stringify(calls));
+
+      // המרה אישית: משתמש מחובר שולח קישור → תמונה פרטית עם af=CB-1001, בלי קבוצה
+      calls.length = 0;
+      await webhook(base, msg(888, 'https://www.aliexpress.com/item/100500111.html', 5));
+      await tick();
+      const ph = photosTo(calls, '888');
+      check('חלק יא: המרה אישית — נשלחה תמונה למשתמש בפרטי', ph.length === 1, JSON.stringify(calls.map(c => c.method + ':' + c.payload.chat_id)));
+      if (ph.length) {
+        const cap = ph[0].payload.caption || '';
+        const btn = ph[0].payload.reply_markup && ph[0].payload.reply_markup.inline_keyboard[0][0];
+        check('חלק יא: המרה אישית — הכיתוב עם כותרת ומחיר מההעשרה', cap.includes('אוזניות בלוטות אלחוטיות') && cap.includes('$15.99'), cap);
+        check('חלק יא: המרה אישית — הכפתור עם af=CB-1001', !!btn && btn.url.includes('af=CB-1001'), JSON.stringify(ph[0].payload.reply_markup));
+        check('חלק יא: המרה אישית — הקישור בכיתוב עם af=CB-1001', cap.includes('af=CB-1001'), cap);
+      }
+      check('חלק יא: המרה אישית — שום דבר לא פורסם בקבוצה', sendsTo(calls, '-100111222').length === 0 && photosTo(calls, '-100111222').length === 0, JSON.stringify(calls));
+      check('חלק יא: פרטיות — שום נתון חשבון בתשובות למשתמש', !JSON.stringify(calls).includes('0501111111') && !JSON.stringify(calls).includes('משתמש ראשון'), JSON.stringify(calls).slice(0, 300));
+
+      // /shop — קישור קנייה אישי עם af שלו
+      calls.length = 0;
+      await webhook(base, msg(888, '/shop', 6));
+      const sh = sendsTo(calls, '888');
+      check('חלק יא: /shop — קישור אישי עם af=CB-1001', sh.length === 1 && sh[0].payload.text.includes('af=CB-1001') && sh[0].payload.text.includes('פתח את AliExpress דרך הקישור הזה לפני קנייה'), JSON.stringify(calls));
+      const shBtn = sh.length && sh[0].payload.reply_markup && sh[0].payload.reply_markup.inline_keyboard[0][0];
+      check('חלק יא: /shop — כפתור עם הקישור האישי', !!shBtn && shBtn.url.includes('af=CB-1001'), JSON.stringify(sh.length ? sh[0].payload.reply_markup : null));
+
+      // חיבור מחדש בקוד אחר — מחליף
+      calls.length = 0;
+      await webhook(base, msg(888, 'CB-1002', 7));
+      check('חלק יא: חיבור מחדש מחליף את הקוד', mod.tgLinkedCode('888') === 'CB-1002' && sendsTo(calls, '888').some(c => c.payload.text.includes('החשבון חובר ✓')), JSON.stringify(mod.cashbackStore.data.telegramLinks));
+
+      // /unlink — ביטול + אישור; אחריו קישור חוזר ל"חבר קודם"
+      calls.length = 0;
+      await webhook(base, msg(888, '/unlink', 8));
+      const un = sendsTo(calls, '888');
+      check('חלק יא: /unlink — אישור ביטול', un.length === 1 && un[0].payload.text.includes('החיבור בוטל ✓') && mod.tgLinkedCode('888') === '', JSON.stringify(calls));
+      calls.length = 0;
+      await webhook(base, msg(888, 'https://www.aliexpress.com/item/100500111.html', 9));
+      check('חלק יא: אחרי /unlink — קישור מחזיר "חבר קודם"', sendsTo(calls, '888').some(c => c.payload.text.includes('כדי לקבל קאשבק')) && photosTo(calls, '888').length === 0, JSON.stringify(calls));
+
+      // הבעלים לא נפגע: קוד מהבעלים מחבר גם אותו, וקישור מהבעלים עדיין מפרסם בקבוצה
+      calls.length = 0;
+      await webhook(base, msg(555, 'CB-1001', 10));
+      check('חלק יא: קוד מהבעלים — מחבר גם אותו', mod.tgLinkedCode('555') === 'CB-1001', JSON.stringify(mod.cashbackStore.data.telegramLinks));
+      calls.length = 0;
+      await webhook(base, msg(555, 'כותרת הבעלים\n$7.77\nhttps://www.aliexpress.com/item/100500111.html', 11));
+      await tick();
+      const g = sendsTo(calls, '-100111222');
+      const gp = photosTo(calls, '-100111222');
+      check('חלק יא: קישור מהבעלים — עדיין מפרסם בקבוצה (לא המרה אישית)', (g.length + gp.length) >= 1 && sendsTo(calls, '555').some(c => c.payload.text.includes('פורסם ✓')), JSON.stringify(calls.map(c => c.method + ':' + c.payload.chat_id)));
+      check('חלק יא: פרסום הבעלים בלי af אישי של משתמש', !JSON.stringify(calls.filter(c => String(c.payload.chat_id) === '-100111222')).includes('af=CB-'), JSON.stringify(calls).slice(0, 300));
     } finally { await close(mod); }
   }
 

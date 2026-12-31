@@ -3018,6 +3018,14 @@ async function handleGuard(req, res, url) {
 // ההצטרפות, בדף ההגדרות ובדף תוצאת הקישור. נתיב הקוד הרגיל
 // (הרשמה עם ref בלי קישור) לא השתנה. הקישור הראשי של דוד נוצר
 // מדף ההגדרות (POST /cashback/setup/my-invite-link, המשתמש הראשון).
+// חדש ב־1.10.7: חיבור חשבון קאשבק לבוט הטלגרם — כל משתמש יכול לשלוח
+// לבוט בצ'אט פרטי את הקוד האישי שלו (CB-xxxx או /link CB-xxxx)
+// והשרת שומר מיפוי telegramLinks ב־cashbackStore.data. משתמש מחובר
+// ששולח קישור מוצר מקבל אותו בחזרה בצ'אט הפרטי עם תת־המעקב האישי
+// שלו (af=CB-xxxx) — אף פעם לא מתפרסם בקבוצה; /shop מחזיר לו קישור
+// כניסה אישי ל־AliExpress; /unlink מבטל את החיבור. הבוט לא חושף
+// למשתמש שום נתון חשבון (לא יתרה, לא שם, לא טלפון) — רק המרת
+// קישורים וקישור הקנייה. התנהגות הבעלים לא השתנתה בכלום.
 // חדש ב־1.9.1: קישור השותפים של דוד + שם פרמטר המעקב נשמרים בהגדרות השרת
 // (דוד מגדיר אותם בדף הניהול), והאפליקציות מושכות אותם מ־GET /cashback/config —
 // כך כל משתמש מקבל את הקישור, לא רק המכשיר שבו דוד הדביק אותו מקומית.
@@ -3628,7 +3636,9 @@ function cbAeStatusJson() {
 // לבוט קישור מוצר בצ'אט פרטי (או מדף ההגדרות), השרת ממיר אותו לקישור
 // שותפים עם מעקב ומפרסם הודעת מבצע בעברית בקבוצה. (ב) התראות פרטיות לדוד
 // בלבד (אף פעם לא לקבוצה): סיכום אחרי סנכרון API שיצר/עדכן זיכויים, והתראה
-// על בקשת משיכה חדשה.
+// על בקשת משיכה חדשה. (ג) חדש ב־1.10.7: כל משתמש קאשבק יכול לחבר את
+// חשבונו לבוט בקוד האישי ולקבל המרות קישורים אישיות וקישור קנייה אישי
+// בצ'אט הפרטי — ראו tgLinks/tgHandleUpdate למטה.
 // הטוקן מגיע רק ממשתנה הסביבה TELEGRAM_BOT_TOKEN — אף פעם לא בקוד, לא
 // בדיסק ולא בשום תשובה. מזהי קבוצה/בעלים: TELEGRAM_GROUP_ID /
 // TELEGRAM_OWNER_ID במשתני סביבה; אם ריקים — משתמשים במזהים שנלכדו מה־
@@ -3668,6 +3678,51 @@ function tgGroupId() { return TELEGRAM_GROUP_ID || tgState().groupId || ''; }
 function tgGroupIdSource() { return TELEGRAM_GROUP_ID ? 'env' : (tgState().groupId ? 'stored' : null); }
 function tgOwnerId() { return TELEGRAM_OWNER_ID || tgState().ownerId || ''; }
 function tgOwnerIdSource() { return TELEGRAM_OWNER_ID ? 'env' : (tgState().ownerId ? 'stored' : null); }
+// ---------- חיבור חשבון קאשבק לבוט (חדש ב־1.10.7) ----------
+// מיפוי מזהה־טלגרם → קוד משתמש קאשבק, נשמר ב־cashbackStore.data תחת
+// telegramLinks. החיבור נעשה כשהמשתמש שולח לבוט בצ'אט פרטי את הקוד
+// האישי שלו מהאפליקציה. הבוט משתמש בחיבור רק להמרת קישורים עם
+// תת־המעקב האישי של המשתמש ולקישור הקנייה שלו — הוא לא חושף אף פעם
+// יתרות, שמות, טלפונים או כל נתון חשבון אחר.
+function tgLinks() {
+  const d = cashbackStore.data;
+  if (!d.telegramLinks || typeof d.telegramLinks !== 'object' || Array.isArray(d.telegramLinks)) d.telegramLinks = {};
+  return d.telegramLinks;
+}
+// הקוד המחובר למזהה טלגרם, או '' אם אין חיבור (או שהמשתמש נמחק מאז).
+function tgLinkedCode(telegramUserId) {
+  if (telegramUserId == null || telegramUserId === '') return '';
+  const code = tgLinks()[String(telegramUserId)];
+  if (!code) return '';
+  return cbUserByCode(code) ? String(code) : '';
+}
+// מחבר מזהה טלגרם לקוד משתמש קיים. מחזיר את המשתמש, או null כשהקוד
+// לא קיים (ואז לא נשמר כלום). חיבור חדש מחליף חיבור קודם.
+function tgLinkUser(telegramUserId, code) {
+  const u = cbUserByCode(code);
+  if (!u) return null;
+  tgLinks()[String(telegramUserId)] = u.code;
+  try { cashbackStore.save(); } catch (e) { /* החיבור נשמר בזיכרון בכל מקרה */ }
+  return u;
+}
+// מבטל חיבור. מחזיר true אם היה חיבור.
+function tgUnlinkUser(telegramUserId) {
+  const links = tgLinks();
+  const key = String(telegramUserId);
+  if (!Object.prototype.hasOwnProperty.call(links, key)) return false;
+  delete links[key];
+  try { cashbackStore.save(); } catch (e) { /* כנ"ל */ }
+  return true;
+}
+// קישור קנייה אישי: כניסה ל־AliExpress דרך אותו נתיב המרה של מבצע
+// (tgTrackedDealLink) עם תת־המעקב של המשתמש — קניות מהביקור שמתחיל
+// בו ייזקפו לו. אם הנתיב החזיר קישור בלי הקוד (למשל אין שום הגדרת
+// שותפים בשרת) — מצרפים את הקוד ידנית, כדי שהקישור תמיד יהיה אישי.
+async function tgPersonalShopLink(code) {
+  let link = await tgTrackedDealLink('https://www.aliexpress.com', code);
+  if (link && String(link).indexOf(String(code)) < 0) link = tgAppendSub(link, code);
+  return link;
+}
 function tgEsc(s) {
   return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
@@ -3916,7 +3971,11 @@ async function tgTranslateTitleToHebrew(title, productId) {
 }
 async function tgPostDeal(opts) {
   if (!tgTokenSet()) { const e = new Error('tg_not_configured'); e.code = 'tg_not_configured'; throw e; }
-  const groupId = tgGroupId();
+  // 1.10.7: opts.chatId — שליחה אישית לצ'אט הפרטי של משתמש מחובר במקום
+  // לקבוצה (מבצע אישי עם תת־המעקב שלו, דרך opts.sub). בלי chatId —
+  // בדיוק כמו קודם: פרסום לקבוצה. (המשתנה groupId הוא יעד השליחה.)
+  const personalChat = opts.chatId != null && String(opts.chatId) !== '' ? String(opts.chatId) : '';
+  const groupId = personalChat || tgGroupId();
   if (!groupId) { const e = new Error('tg_no_group'); e.code = 'tg_no_group'; throw e; }
   const link = await tgTrackedDealLink(String(opts.url || '').trim(), opts.sub || '');
   const markup = { reply_markup: { inline_keyboard: [[{ text: '🛒 לקנייה', url: link }]] } };
@@ -3965,7 +4024,9 @@ async function tgPostDeal(opts) {
     diag.postedAs = 'text';
     return link;
   } finally {
-    tgDealDiagRecord(diag);
+    // האבחון (lastDealDiag) מתעד פרסומי קבוצה בלבד — שליחה אישית לצ'אט
+    // פרטי (1.10.7) לא נרשמת בו.
+    if (!personalChat) tgDealDiagRecord(diag);
   }
 }
 // התראה פרטית לדוד בלבד. מחזיר true/false, אף פעם לא זורק.
@@ -4028,8 +4089,26 @@ async function aeFetchProductInfo(productId) {
     return list[0] || null;
   } catch (e) { return null; }
 }
+// מבצע אישי למשתמש מחובר (1.10.7): מעשירים כמו במבצע ידני של הבעלים
+// (כותרת/מחיר/תמונה מה־API ממלאים חסרים; שורות שהמשתמש כתב מנצחות),
+// ממירים עם תת־המעקב האישי שלו ושולחים אליו בצ'אט הפרטי בלבד —
+// אף פעם לא לקבוצה. זורק בכל כשל כדי שהקורא ישלח הודעת שגיאה ברורה.
+async function tgSendPersonalDeal(chatId, userCode, productUrl, dealTitle, dealPrice) {
+  let title = dealTitle || '';
+  let price = dealPrice || '';
+  let image = '';
+  const info = await aeFetchProductInfo(aeProductIdFromUrl(productUrl));
+  if (info) {
+    if (!title) title = info.title;
+    if (!price) price = info.priceText;
+    image = info.image || '';
+  }
+  return tgPostDeal({ url: productUrl, title, price, image, sub: userCode, chatId });
+}
 // טיפול בעדכון אחד מה־webhook. מזהי צ'אט/משתמש מאומתים מול המוגדר לפני
-// כל פעולה; עדכונים מזרים לא מוכרים מתעלמים בשקט.
+// כל פעולה. הבעלים: בדיוק כמו תמיד (פרסום מבצעים בקבוצה, /start עם
+// המזהה). שאר המשתמשים (1.10.7): חיבור חשבון בקוד אישי, המרת קישורים
+// אישית בצ'אט הפרטי, /shop ו־/unlink — בלי לחשוף שום נתון חשבון.
 async function tgHandleUpdate(upd) {
   if (!upd || typeof upd !== 'object') return;
   // הבוט נוסף לקבוצה/שונה הסטטוס שלו בה — לוכדים את מזהה הקבוצה
@@ -4045,6 +4124,8 @@ async function tgHandleUpdate(upd) {
   if (chat.type !== 'private') return;
   const fromId = msg.from && msg.from.id != null ? String(msg.from.id) : '';
   const text = String(msg.text || '');
+  const trimmed = text.trim();
+  const TG_LINK_FIRST = 'כדי לקבל קאשבק, שלח לי קודם את הקוד האישי שלך מהאפליקציה (למשל CB-1001)';
   if (/^\/start\b/.test(text)) {
     // שומרים את מזהה הבעלים מה־/start הראשון (גיבוי כש־TELEGRAM_OWNER_ID ריק)
     if (fromId) {
@@ -4052,38 +4133,109 @@ async function tgHandleUpdate(upd) {
       if (st.ownerId !== fromId) { st.ownerId = fromId; tgSaveState(); }
     }
     if (tgTokenSet() && fromId) {
-      await tgSend(chat.id,
-        'שלום! 👋 המזהה שלך בטלגרם הוא: <code>' + tgEsc(fromId) + '</code>\n\n' +
-        'כדי לפרסם מבצע בקבוצה: שלח לי כאן קישור למוצר ב־AliExpress, ואני אהפוך אותו לקישור שותפים ואפרסם בקבוצה.\n' +
-        'אפשר להוסיף שורות: שורה ראשונה = שם המבצע, שורה שנייה = מחיר.');
+      if (tgOwnerId() && fromId === String(tgOwnerId())) {
+        await tgSend(chat.id,
+          'שלום! 👋 המזהה שלך בטלגרם הוא: <code>' + tgEsc(fromId) + '</code>\n\n' +
+          'כדי לפרסם מבצע בקבוצה: שלח לי כאן קישור למוצר ב־AliExpress, ואני אהפוך אותו לקישור שותפים ואפרסם בקבוצה.\n' +
+          'אפשר להוסיף שורות: שורה ראשונה = שם המבצע, שורה שנייה = מחיר.');
+      } else {
+        // /start של משתמש רגיל (1.10.7): הסבר קצר על חיבור החשבון
+        await tgSend(chat.id,
+          'שלום! 👋 כאן מקבלים קאשבק על קניות ב־AliExpress.\n\n' +
+          '1️⃣ חבר את החשבון: שלח לי את הקוד האישי שלך מהאפליקציה (למשל CB-1001).\n' +
+          '2️⃣ אחרי החיבור: שלח לי קישור של מוצר ואחזיר לך אותו עם הקאשבק האישי שלך, או כתוב /shop לקישור הקנייה האישי שלך.');
+      }
     }
     return;
   }
-  // פרסום מבצע — רק מהבעלים
+  if (!fromId) return;
   const owner = tgOwnerId();
-  if (!owner || !fromId || fromId !== String(owner)) return;
+  const isOwner = !!owner && fromId === String(owner);
   const urlMatch = text.match(/https?:\/\/\S+/);
-  if (!urlMatch) {
+  if (urlMatch) {
+    const productUrl = urlMatch[0];
+    const rest = text.replace(productUrl, '');
+    const lines = rest.split('\n').map(s => s.trim()).filter(Boolean);
+    if (!isOwner) {
+      // משתמש רגיל עם קישור: מחובר → המרה אישית בצ'אט הפרטי בלבד;
+      // לא מחובר → בקשת חיבור. אף פעם לא פרסום בקבוצה.
+      const linkedCode = tgLinkedCode(fromId);
+      if (!linkedCode) {
+        if (tgTokenSet()) await tgSend(chat.id, TG_LINK_FIRST);
+        return;
+      }
+      try {
+        await tgSendPersonalDeal(chat.id, linkedCode, productUrl, lines[0] || '', lines[1] || '');
+      } catch (e) {
+        if (tgTokenSet()) await tgSend(chat.id, 'מצטער, לא הצלחתי להמיר את הקישור כרגע. נסה שוב בעוד כמה דקות.');
+      }
+      return;
+    }
+    // פרסום מבצע של הבעלים — בדיוק כמו קודם (הקישור קודם לקוד:
+    // הודעה עם קישור תמיד הולכת לנתיב הפרסום, גם אם יש בה גם קוד).
+    let dealTitle = lines[0] || '';
+    let dealPrice = lines[1] || '';
+    let dealImage = '';
+    // העשרה (1.10.1): אם בקישור יש מזהה מוצר — מנסים למשוך מה־API כותרת,
+    // מחיר ותמונה. שורות שהבעלים כתב בעצמו תמיד מנצחות; ההעשרה רק ממלאת
+    // חסרים ומוסיפה תמונה. כל כשל — ממשיכים כרגיל, בלי העשרה.
+    const info = await aeFetchProductInfo(aeProductIdFromUrl(productUrl));
+    if (info) {
+      if (!dealTitle) dealTitle = info.title;
+      if (!dealPrice) dealPrice = info.priceText;
+      dealImage = info.image || '';
+    }
+    const link = await tgPostDeal({ url: productUrl, title: dealTitle, price: dealPrice, image: dealImage });
+    if (tgTokenSet()) await tgSend(chat.id, 'פורסם ✓\n' + tgEsc(link));
+    return;
+  }
+  // /unlink — ביטול חיבור החשבון (1.10.7)
+  if (/^\/unlink\b/.test(trimmed)) {
+    const had = tgUnlinkUser(fromId);
+    if (tgTokenSet()) await tgSend(chat.id, had
+      ? 'החיבור בוטל ✓ החשבון שלך כבר לא מחובר לבוט. כדי לחבר שוב — שלח לי את הקוד האישי שלך.'
+      : 'החשבון שלך לא מחובר לבוט, אז אין מה לבטל.');
+    return;
+  }
+  // /shop — קישור קנייה אישי (1.10.7)
+  if (/^\/shop\b/.test(trimmed)) {
+    const linkedCode = tgLinkedCode(fromId);
+    if (!linkedCode) {
+      if (tgTokenSet()) await tgSend(chat.id, TG_LINK_FIRST);
+      return;
+    }
+    try {
+      const shopLink = await tgPersonalShopLink(linkedCode);
+      if (!shopLink) throw new Error('no_shop_link');
+      if (tgTokenSet()) await tgSend(chat.id,
+        '🛒 קישור הקנייה האישי שלך:\n' + tgEsc(shopLink) + '\n\nפתח את AliExpress דרך הקישור הזה לפני קנייה, והקניות ייזקפו לך.',
+        { reply_markup: { inline_keyboard: [[{ text: '🛒 לקנייה ב־AliExpress', url: shopLink }]] } });
+    } catch (e) {
+      if (tgTokenSet()) await tgSend(chat.id, 'מצטער, לא הצלחתי ליצור את קישור הקנייה כרגע. נסה שוב בעוד כמה דקות.');
+    }
+    return;
+  }
+  // חיבור חשבון (1.10.7): הודעה שהיא קוד בלבד (CB-xxxx) או /link CB-xxxx.
+  // חל על כל משתמש — גם על הבעלים (לא מזיק; פרסום עדיין דורש קישור).
+  const linkMatch = trimmed.match(/^(?:\/link\s+)?(CB-\d+)$/i) || trimmed.match(/^\/link\s+(\S+)$/i);
+  if (linkMatch) {
+    const u = tgLinkUser(fromId, linkMatch[1]);
+    if (tgTokenSet()) {
+      if (u) await tgSend(chat.id, 'החשבון חובר ✓ מעכשיו שלח לי קישור של מוצר ואחזיר לך אותו עם הקאשבק האישי שלך.\nכתוב לי /shop לקישור הקנייה האישי שלך');
+      else await tgSend(chat.id, 'לא מצאתי קוד כזה. בדוק שהעתקת את הקוד האישי שלך מהאפליקציה בדיוק (למשל CB-1001) ונסה שוב.');
+    }
+    return;
+  }
+  // הודעה בלי קישור ובלי פקודה מוכרת
+  if (isOwner) {
     if (tgTokenSet()) await tgSend(chat.id, 'שלח לי קישור למוצר ב־AliExpress ואפרסם אותו בקבוצה. אפשר להוסיף שם מבצע ומחיר בשורות נפרדות.');
     return;
   }
-  const productUrl = urlMatch[0];
-  const rest = text.replace(productUrl, '');
-  const lines = rest.split('\n').map(s => s.trim()).filter(Boolean);
-  let dealTitle = lines[0] || '';
-  let dealPrice = lines[1] || '';
-  let dealImage = '';
-  // העשרה (1.10.1): אם בקישור יש מזהה מוצר — מנסים למשוך מה־API כותרת,
-  // מחיר ותמונה. שורות שהבעלים כתב בעצמו תמיד מנצחות; ההעשרה רק ממלאת
-  // חסרים ומוסיפה תמונה. כל כשל — ממשיכים כרגיל, בלי העשרה.
-  const info = await aeFetchProductInfo(aeProductIdFromUrl(productUrl));
-  if (info) {
-    if (!dealTitle) dealTitle = info.title;
-    if (!dealPrice) dealPrice = info.priceText;
-    dealImage = info.image || '';
+  if (tgTokenSet()) {
+    await tgSend(chat.id, tgLinkedCode(fromId)
+      ? 'שלח לי קישור של מוצר ב־AliExpress ואחזיר לך אותו עם הקאשבק האישי שלך. לקישור קנייה אישי כתוב /shop'
+      : TG_LINK_FIRST);
   }
-  const link = await tgPostDeal({ url: productUrl, title: dealTitle, price: dealPrice, image: dealImage });
-  if (tgTokenSet()) await tgSend(chat.id, 'פורסם ✓\n' + tgEsc(link));
 }
 // POST /telegram/webhook — תמיד עונים 200 כדי שטלגרם לא ינסה שוב ושוב.
 async function handleTelegramWebhook(req, res) {
@@ -5476,7 +5628,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.10.6',
+      version: '1.10.7',
       services: [
         { name: 'statusone', version: '1.8.0', basePath: '/' },
         { name: 'barber-queue', version: '1.0.0', basePath: '/api' },
@@ -5541,6 +5693,7 @@ if (require.main === module) {
 module.exports = { server, cashbackStore, handleCashback, cbImportCsv, cbParseCsv, cbBalances, cbMapColumns, cbNormCode, cbBonuses, cbReferralInfo, cbResolveReferrer, cbAddCredit, cbInviteSig, cbInviteCheck, cbMakeInviteLink, CB_INVITE_VALID_DAYS, aeCall, aeSign, aeSyncOrders, aeGenerateLink, aeFindSubCode, aeConfigured, cbAeStatusJson,
   aeStartAutoSync, aeStopAutoSync, aeAutoSyncTick, aeAutoSyncState, aeSyncIntervalHours, AE_FIRST_SYNC_DELAY_MS,
   tgCall, tgSend, tgSendPhoto, tgSendPhotoUpload, tgDownloadImage, tgLastDealDiag, tgReferralFooter, tgNotifyOwner, tgPostDeal, tgTrackedDealLink, tgDealText, tgDealCaption, tgTranslateTitleToHebrew, tgTitleTranslationBody, tgStatusJson, tgState, tgGroupId, tgOwnerId, tgTokenSet, handleTelegramWebhook,
+  tgLinks, tgLinkedCode, tgLinkUser, tgUnlinkUser, tgPersonalShopLink, tgSendPersonalDeal,
   __setTitleTranslateTimeoutMs: (ms) => { const n = Number(ms); if (n > 0) tgTitleTranslateTimeoutMs = n; },
   aeFetchHotProducts, aeExtractProductArray, aeNormHotProduct, aeFindImageUrl, aeLooksLikeImageUrl, aeProductIdFromUrl, aeFetchProductInfo, tgAutoDealState, tgAutoDealStatusJson, tgPostOneAutoDeal, tgAutoDealTick, tgStartAutoDeals, tgStopAutoDeals, tgAutoDealSetEnabled, tgAutoDealSetLimit, tgAutoDealSetHours, tgHourLabel, TG_DEAL_TICK_MS, TG_DEAL_FIRST_DELAY_MS,
   __setAutoDealNow: (fn) => { tgDealNowFn = (typeof fn === 'function') ? fn : () => Date.now(); },
