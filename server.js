@@ -100,7 +100,7 @@ const gabaiStore = new JsonStore(path.join(DATA_DIR, 'gabai'),
 const guardStore = new JsonStore(path.join(DATA_DIR, 'guard'),
   { users: [], alerts: [] }, []);
 const cashbackStore = new JsonStore(path.join(DATA_DIR, 'cashback'),
-  { users: [], credits: [], withdrawals: [], bonuses: [], settings: { cashbackPercent: 50, affiliateLink: '', trackingParam: 'af', referralBonusIls: 5 }, nextCode: 1001, aeOrders: [], aeUnmatched: [], aeSync: { lastSync: 0, lastResult: null } }, []);
+  { users: [], credits: [], withdrawals: [], bonuses: [], settings: { cashbackPercent: 50, affiliateLink: '', trackingParam: 'af', referralBonusIls: 5, minWithdrawIls: 50, usdIlsRate: 3.7 }, nextCode: 1001, aeOrders: [], aeUnmatched: [], aeSync: { lastSync: 0, lastResult: null } }, []);
 
 // ---------- עזרים משותפים ----------
 const now = () => Date.now();
@@ -2353,14 +2353,18 @@ function recipesGeminiBody(userRequest) {
   };
 }
 let geminiTransport = null; // לבדיקות בלבד: מחליף את הקריאה האמיתית לגוגל במוק
-async function callGemini(userRequest) {
-  const bodyObj = recipesGeminiBody(userRequest);
+// קריאת generateContent גנרית ל־Gemini (אותו מפתח שרת ואותו מודל) —
+// משותפת למתכוני ה־AI ולתרגום כותרות המבצעים (1.10.6).
+async function geminiGenerate(bodyObj) {
   if (geminiTransport) return geminiTransport(bodyObj);
   const url = 'https://generativelanguage.googleapis.com/v1beta/models/'
     + encodeURIComponent(GEMINI_MODEL) + ':generateContent';
   return httpsPost(url,
     { 'Content-Type': 'application/json; charset=utf-8', 'x-goog-api-key': GEMINI_API_KEY },
     JSON.stringify(bodyObj));
+}
+async function callGemini(userRequest) {
+  return geminiGenerate(recipesGeminiBody(userRequest));
 }
 function recipesGeminiError(status, body) {
   const b = String(body || '');
@@ -3029,7 +3033,22 @@ function cbSettings() {
   if (typeof s.affiliateLink !== 'string') s.affiliateLink = '';
   if (typeof s.trackingParam !== 'string' || !s.trackingParam.trim()) s.trackingParam = 'af';
   if (typeof s.referralBonusIls !== 'number' || isNaN(s.referralBonusIls)) s.referralBonusIls = 5;
+  if (typeof s.minWithdrawIls !== 'number' || isNaN(s.minWithdrawIls)) s.minWithdrawIls = 50;
+  if (typeof s.usdIlsRate !== 'number' || isNaN(s.usdIlsRate) || s.usdIlsRate <= 0) s.usdIlsRate = 3.7;
   return s;
+}
+// ולידציה להגדרות המשיכה (חדש ב־1.10.5): מינימום משיכה בשקלים (0 = אין
+// מינימום) ושער דולר־שקל — כי זיכויי הקניות נשמרים בדולרים, והמינימום
+// (כמו בונוסי ההפניה) הוא בשקלים, אז בקשת משיכה נבדקת אחרי המרה בשער.
+function cbParseMinWithdrawIls(v) {
+  const n = Number(v);
+  if (isNaN(n) || n < 0 || n > 10000) return null;
+  return cbRound(n);
+}
+function cbParseUsdIlsRate(v) {
+  const n = Number(v);
+  if (isNaN(n) || n < 2 || n > 6) return null;
+  return Math.round(n * 1000) / 1000;
 }
 // ---------- קישורי הזמנה אישיים חתומים (חדש ב־1.10.4) ----------
 // כל משתמש מקבל קישור אישי לשיתוף: {BASE}/cashback/join?ref=<קוד>&exp=<שניות>&sig=<חתימה>.
@@ -3078,11 +3097,12 @@ function cbInviteExpiryHe(exp) {
 }
 // מה שהאפליקציה רשאית לראות: קישור השותפים (או null אם דוד עוד לא הגדיר) + שם הפרמטר
 // + בונוס "חבר מביא חבר" בשקלים והאם התוכנית פעילה (1.10.0)
-// + תוקף קישור הזמנה בימים (1.10.4).
+// + תוקף קישור הזמנה בימים (1.10.4)
+// + מינימום משיכה בשקלים ושער הדולר (1.10.5), כדי שהאפליקציה תציג אותם.
 function cbPublicConfig() {
   const s = cbSettings();
   const link = String(s.affiliateLink || '').trim();
-  return { affiliateLink: link ? link : null, trackingParam: s.trackingParam, referralBonusIls: s.referralBonusIls, referralEnabled: s.referralBonusIls > 0, inviteValidDays: CB_INVITE_VALID_DAYS };
+  return { affiliateLink: link ? link : null, trackingParam: s.trackingParam, referralBonusIls: s.referralBonusIls, referralEnabled: s.referralBonusIls > 0, inviteValidDays: CB_INVITE_VALID_DAYS, minWithdrawIls: s.minWithdrawIls, usdIlsRate: s.usdIlsRate };
 }
 function cbRound(n) { return Math.round((Number(n) || 0) * 100) / 100; }
 function cbUserByPhone(phone) { return cbUsers().find(u => u.phone === phone) || null; }
@@ -3824,12 +3844,85 @@ function tgDealCaption(title, price, link) {
   }
   return text;
 }
+// ---------- תרגום כותרות מבצעים לעברית (חדש ב־1.10.6) ----------
+// כותרת המוצר בפרסומי המבצעים מתורגמת לעברית דרך Gemini — אותו מפתח
+// שרת ואותו מודל של מתכוני ה־AI (geminiGenerate). התרגום רץ בנתיב
+// הפרסום המשותף (tgPostDeal), כך שהוא חל על מבצעים אוטומטיים ועל
+// מבצעים ידניים מהבוט כאחד. התוצאה נשמרת במטמון ב־cashbackStore לפי
+// מזהה מוצר (או לפי הכותרת עצמה כשאין מזהה), כדי שאותו מוצר לא
+// יתורגם פעמיים. כל כשל — אין מפתח בשרת, שגיאת API, timeout קצר,
+// תשובה ריקה או תוצאה שנראית שגויה — מחזיר את הכותרת המקורית:
+// פרסום מבצע לעולם לא נתקע ולא הולך לאיבוד בגלל תרגום.
+let tgTitleTranslateTimeoutMs = 8000;
+function tgTitleCache() {
+  const d = cashbackStore.data;
+  if (!d.titleTranslations || typeof d.titleTranslations !== 'object') d.titleTranslations = {};
+  return d.titleTranslations;
+}
+function tgTitleTranslationBody(title) {
+  const prompt = 'Translate the following AliExpress product title into natural Hebrew. '
+    + 'Translate faithfully: keep brand names, model numbers, sizes, quantities and units exactly as they are. '
+    + 'Do not add marketing words, explanations or quotation marks. '
+    + 'Output ONLY the translated title, nothing else.\n' + title;
+  return {
+    contents: [{ role: 'user', parts: [{ text: prompt }] }],
+    generationConfig: { maxOutputTokens: 256, temperature: 0.2 }
+  };
+}
+function tgGeminiText(json) {
+  try {
+    const parts = json && json.candidates && json.candidates[0] && json.candidates[0].content && json.candidates[0].content.parts;
+    if (!Array.isArray(parts)) return '';
+    return parts.map(p => (p && typeof p.text === 'string') ? p.text : '').join('').trim();
+  } catch (e) { return ''; }
+}
+async function tgTranslateTitleToHebrew(title, productId) {
+  const src = String(title || '').trim();
+  if (!src) return src;
+  if (!GEMINI_API_KEY) return src;
+  // כותרת שכבר בעברית בעיקרה (למשל כותרת שהבעלים כתב בעצמו) — לא מתרגמים.
+  const heCount = (src.match(/[\u0590-\u05FF]/g) || []).length;
+  const letterCount = (src.match(/[A-Za-z\u0590-\u05FF]/g) || []).length;
+  if (letterCount > 0 && heCount / letterCount > 0.5) return src;
+  const cache = tgTitleCache();
+  const key = productId ? 'id:' + String(productId) : 't:' + src;
+  const hit = cache[key];
+  if (hit && typeof hit.he === 'string' && hit.he) return hit.he;
+  let translated = '';
+  try {
+    const call = geminiGenerate(tgTitleTranslationBody(src));
+    const timeout = new Promise((_, rej) => { setTimeout(() => rej(new Error('translate_timeout')), tgTitleTranslateTimeoutMs); });
+    const r = await Promise.race([call, timeout]);
+    if (r && r.status >= 200 && r.status < 300) {
+      let j = null;
+      try { j = JSON.parse(r.body); } catch (e) { /* תשובה לא־JSON — נופלים לכותרת המקורית */ }
+      translated = tgGeminiText(j);
+    }
+  } catch (e) { translated = ''; }
+  // ניקוי: שורה ראשונה בלבד, בלי מירכאות עוטפות.
+  translated = String(translated || '').split('\n')[0].replace(/^["'«»\s]+|["'«»\s]+$/g, '').trim();
+  // שומר סף: תוצאה ריקה, בלי אף אות עברית, או ארוכה בהרבה מהמקור —
+  // נראית שגויה, נשארים עם המקור.
+  if (!translated || !/[\u0590-\u05FF]/.test(translated)) return src;
+  if (translated.length > src.length * 2 + 20 || translated.length > 400) return src;
+  cache[key] = { he: translated, at: Date.now() };
+  const keys = Object.keys(cache);
+  if (keys.length > 1000) { // גיזום המטמון — הישנים ביותר נמחקים ראשונים
+    keys.sort((a, b) => (cache[a].at || 0) - (cache[b].at || 0));
+    for (let i = 0; i < keys.length - 1000; i++) delete cache[keys[i]];
+  }
+  try { cashbackStore.save(); } catch (e) { /* מטמון בלבד — לא מפיל פרסום */ }
+  return translated;
+}
 async function tgPostDeal(opts) {
   if (!tgTokenSet()) { const e = new Error('tg_not_configured'); e.code = 'tg_not_configured'; throw e; }
   const groupId = tgGroupId();
   if (!groupId) { const e = new Error('tg_no_group'); e.code = 'tg_no_group'; throw e; }
   const link = await tgTrackedDealLink(String(opts.url || '').trim(), opts.sub || '');
   const markup = { reply_markup: { inline_keyboard: [[{ text: '🛒 לקנייה', url: link }]] } };
+  // 1.10.6: כותרת בעברית — מתרגמים דרך Gemini (מטמון לפי מזהה מוצר);
+  // בכל כשל נשארת הכותרת המקורית והפרסום ממשיך בדיוק כרגיל.
+  const displayTitle = await tgTranslateTitleToHebrew(opts.title, opts.productId || aeProductIdFromUrl(opts.url || ''));
   // 1.10.1: כשיש תמונת מוצר — מפרסמים אותה עם הטקסט ככיתוב (sendPhoto).
   // 1.10.3: אם השליחה לפי כתובת נכשלת — מורידים את התמונה בעצמנו ומעלים
   // אותה כקובץ. אם גם זה נכשל (או שאין תמונה) — נופלים להודעת טקסט
@@ -3848,7 +3941,7 @@ async function tgPostDeal(opts) {
   };
   try {
     if (image) {
-      const caption = tgDealCaption(opts.title, opts.price, link);
+      const caption = tgDealCaption(displayTitle, opts.price, link);
       try {
         await tgSendPhoto(groupId, image, caption, markup);
         diag.photoByUrl = 'ok';
@@ -3868,7 +3961,7 @@ async function tgPostDeal(opts) {
         }
       }
     }
-    await tgSend(groupId, tgDealText(opts.title, opts.price, link), markup);
+    await tgSend(groupId, tgDealText(displayTitle, opts.price, link), markup);
     diag.postedAs = 'text';
     return link;
   } finally {
@@ -4176,7 +4269,7 @@ async function tgPostOneAutoDeal(opts) {
     }
     let link;
     try {
-      link = await tgPostDeal({ url: cand.url, title: cand.title, price: cand.priceText, image: cand.image, source: 'auto' });
+      link = await tgPostDeal({ url: cand.url, title: cand.title, price: cand.priceText, image: cand.image, source: 'auto', productId: cand.id });
     } catch (e) {
       // 429 של טלגרם: עוצרים כאן. המוצר לא מסומן כפורסם, והטיק הבא ינסה שוב.
       if (/429|too many requests/i.test(String((e && e.message) || ''))) return { posted: 0, error: 'tg_rate_limited', poolSize: products.length };
@@ -4310,7 +4403,9 @@ td,th{border:1px solid #444;padding:6px 8px;text-align:right}
 <label>אחוז החזר למשתמש מהעמלה: <input type="number" id="pct" min="0" max="100" step="1" size="5"> %</label><br>
 <label>קישור שותפים לדוגמה (מ־AliExpress Portals):<br><input type="text" id="affLink" size="70" dir="ltr" style="width:98%"></label><br>
 <label>שם פרמטר מעקב: <input type="text" id="trackParam" size="12" dir="ltr"> (ברירת מחדל af)</label><br>
-<label>בונוס חבר מביא חבר: <input type="number" id="refBonus" min="0" max="100" step="1" size="5"> ₪ (משולם למפנה כשהחבר עושה קנייה ראשונה; 0 = כבוי)</label>
+<label>בונוס חבר מביא חבר: <input type="number" id="refBonus" min="0" max="100" step="1" size="5"> ₪ (משולם למפנה כשהחבר עושה קנייה ראשונה; 0 = כבוי)</label><br>
+<label>מינימום משיכה: <input type="number" id="minWithdraw" min="0" max="10000" step="1" size="6"> ₪ (0 = אין מינימום; סכום המשיכה בדולרים מומר לפי השער)</label><br>
+<label>שער דולר: <input type="number" id="usdRate" min="2" max="6" step="0.001" size="6"> ₪ לדולר אחד</label>
 <p>הקישור והפרמטר נשמרים בשרת, וכל האפליקציות מושכות אותם לבד — כך החנות פתוחה אצל כל המשתמשים, לא רק בטלפון שלך.</p>
 <button onclick="saveSettings()">שמור הגדרות</button>
 <div id="settingsMsg" class="msg"></div>
@@ -4357,6 +4452,8 @@ async function loadData(){
     document.getElementById('affLink').value = d.settings.affiliateLink || '';
     document.getElementById('trackParam').value = d.settings.trackingParam || 'af';
     document.getElementById('refBonus').value = (d.settings.referralBonusIls != null ? d.settings.referralBonusIls : 5);
+    document.getElementById('minWithdraw').value = (d.settings.minWithdrawIls != null ? d.settings.minWithdrawIls : 50);
+    document.getElementById('usdRate').value = (d.settings.usdIlsRate != null ? d.settings.usdIlsRate : 3.7);
     let h = '<table><tr><th>קוד</th><th>שם</th><th>טלפון</th><th>ממתין</th><th>זמין</th><th>שולם</th><th>בונוס (₪)</th><th>הופנה ע״י</th></tr>';
     d.users.forEach(function(u){ h += '<tr><td>' + u.code + '</td><td>' + u.name + '</td><td>' + u.phone + '</td><td>' + fmt(u.balances.pending) + '</td><td>' + fmt(u.balances.available) + '</td><td>' + fmt(u.balances.paidTotal) + '</td><td>' + fmt(u.bonusIls || 0) + '</td><td>' + (u.referredBy || '') + '</td></tr>'; });
     document.getElementById('users').innerHTML = h + '</table>';
@@ -4371,7 +4468,7 @@ async function loadData(){
 async function saveSettings(){
   const out = document.getElementById('settingsMsg');
   try {
-    const r = await api('POST', '/cashback/admin/settings', { percent: Number(document.getElementById('pct').value), affiliateLink: document.getElementById('affLink').value.trim(), trackingParam: document.getElementById('trackParam').value.trim() || 'af', referralBonusIls: Number(document.getElementById('refBonus').value) });
+    const r = await api('POST', '/cashback/admin/settings', { percent: Number(document.getElementById('pct').value), affiliateLink: document.getElementById('affLink').value.trim(), trackingParam: document.getElementById('trackParam').value.trim() || 'af', referralBonusIls: Number(document.getElementById('refBonus').value), minWithdrawIls: Number(document.getElementById('minWithdraw').value), usdIlsRate: Number(document.getElementById('usdRate').value) });
     document.getElementById('affLink').value = r.settings.affiliateLink || '';
     document.getElementById('trackParam').value = r.settings.trackingParam || 'af';
     out.textContent = 'נשמר ✓ — האפליקציות ימשכו את הקישור מהשרת.';
@@ -4463,6 +4560,25 @@ button{font-size:18px;background:#2E7D32;color:#F5F5F5;border:none;cursor:pointe
 הראשונה שלו. 0 = התוכנית כבויה. (כדי לכבות באמת צריך לכתוב 0 — שדה ריק
 לא משנה כלום.)</p>
 <button type="submit">שמור הגדרות</button>
+</form>
+</div>
+<div class="card">
+<h2 style="font-size:19px;margin-top:0">משיכה ומטבע 💸</h2>
+<p>מינימום משיכה: משתמש יכול לבקש משיכה רק אם הסכום שווה לפחות
+למינימום בשקלים. זיכויי הקניות נשמרים בדולרים, ולכן ההשוואה נעשית
+אחרי המרה לפי שער הדולר שמוגדר כאן. 0 בשדה המינימום = אין מינימום בכלל.</p>
+<p class="small">הערכים הנוכחיים: מינימום ₪${cbEscapeHtml(s.minWithdrawIls)} · שער: $1 = ₪${cbEscapeHtml(s.usdIlsRate)}.</p>
+<form method="POST" action="/cashback/setup/withdraw-settings">
+<label>קוד ניהול:
+<input type="password" name="adminCode" autocomplete="off">
+</label>
+<label>מינימום משיכה (₪, 0–10000):
+<input type="number" name="minWithdrawIls" min="0" max="10000" step="1" value="${cbEscapeHtml(s.minWithdrawIls)}">
+</label>
+<label>שער דולר (₪ לדולר אחד, 2–6):
+<input type="number" name="usdIlsRate" min="2" max="6" step="0.001" value="${cbEscapeHtml(s.usdIlsRate)}">
+</label>
+<button type="submit">שמור הגדרות משיכה</button>
 </form>
 </div>
 <div class="card">
@@ -5091,6 +5207,41 @@ async function handleCashback(req, res, url) {
         '<p>מעכשיו הבוט יפרסם לבד מבצעים רק בין ' + cbEscapeHtml(tgHourLabel(a.startHour)) + ' ל־' + cbEscapeHtml(tgHourLabel(a.endHour)) + ' (שעון ישראל). כפתור הפרסום הידני עדיין מפרסם מיד, בכל שעה.</p>'));
     }
 
+    // מינימום משיכה ושער דולר מדף ההגדרות (1.10.5) — בלי קוד ובלי GitHub.
+    // שדה ריק = לא משנים את הערך הקיים; ערך לא תקין = דף שגיאה ושום
+    // דבר לא נשמר (שני השדות מתעדכנים יחד או בכלל לא).
+    if (req.method === 'POST' && p === '/cashback/setup/withdraw-settings') {
+      const form = cbParseForm(await readRawBody(req, MAX_BODY_CASHBACK));
+      if (!cbAdminOk(req, { adminCode: form.adminCode }, url)) {
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbSetupErrorHtml('קוד ניהול שגוי', 'הקוד שהוקלד לא נכון, וההגדרות לא השתנו.'));
+      }
+      const s = cbSettings();
+      let newMin = s.minWithdrawIls, newRate = s.usdIlsRate;
+      if (String(form.minWithdrawIls || '').trim() !== '') {
+        const v = cbParseMinWithdrawIls(form.minWithdrawIls);
+        if (v === null) {
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+          return res.end(cbSetupErrorHtml('מינימום משיכה לא תקין', 'המינימום צריך להיות מספר בין 0 ל־10000 (0 = אין מינימום). ההגדרות לא השתנו.'));
+        }
+        newMin = v;
+      }
+      if (String(form.usdIlsRate || '').trim() !== '') {
+        const v = cbParseUsdIlsRate(form.usdIlsRate);
+        if (v === null) {
+          res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
+          return res.end(cbSetupErrorHtml('שער דולר לא תקין', 'השער צריך להיות מספר בין 2 ל־6 שקלים לדולר אחד. ההגדרות לא השתנו.'));
+        }
+        newRate = v;
+      }
+      s.minWithdrawIls = newMin;
+      s.usdIlsRate = newRate;
+      cashbackStore.save();
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(cbTgResultHtml(true, 'הגדרות המשיכה נשמרו ✓',
+        '<p>מינימום משיכה: ' + (newMin > 0 ? '₪' + cbEscapeHtml(newMin) : 'אין מינימום (0)') + '</p><p>שער דולר: $1 = ₪' + cbEscapeHtml(newRate) + '</p><p>המינימום חל רק על בקשות משיכה חדשות — בקשות שכבר נוצרו לא משתנות.</p>'));
+    }
+
     // קישור ההזמנה הראשי של דוד (1.10.4): יוצר קישור חתום טרי למשתמש
     // הראשון שנרשם (CB-1001) ומציג אותו כטקסט פשוט להעתקה, עם תאריך
     // התוקף ותנאי 3 הימים. קוד ניהול שגוי → 403; אין משתמשים → דף שגיאה.
@@ -5184,6 +5335,14 @@ async function handleCashback(req, res, url) {
       if (!(amount > 0)) return sendJson(res, 400, { error: 'סכום לא תקין' });
       const bal = cbBalances(u.code);
       if (amount > bal.available) return sendJson(res, 400, { error: 'הסכום גבוה מהיתרה הזמינה', available: bal.available });
+      // מינימום משיכה (1.10.5): הזיכויים בדולרים והמינימום בשקלים, אז
+      // ממירים לפי השער המוגדר. האכיפה היא רק ביצירת בקשה חדשה — בקשות
+      // שכבר נוצרו (ממתינות או ששולמו) לא מושפעות משינוי ההגדרה.
+      const wset = cbSettings();
+      if (wset.minWithdrawIls > 0) {
+        const amountIls = cbRound(amount * wset.usdIlsRate);
+        if (amountIls < wset.minWithdrawIls) return sendJson(res, 400, { error: 'אפשר למשוך רק מ־₪' + wset.minWithdrawIls + ' ומעלה', minWithdrawIls: wset.minWithdrawIls, usdIlsRate: wset.usdIlsRate, amountIls });
+      }
       const w = { id: uid(), userCode: u.code, amount, method: cleanText(body.method, 20) || 'bit', status: 'pending', createdAt: now(), paidAt: 0 };
       cbWithdrawals().push(w);
       cashbackStore.save();
@@ -5253,6 +5412,16 @@ async function handleCashback(req, res, url) {
         if (isNaN(rb) || rb < 0 || rb > 100) return sendJson(res, 400, { error: 'בונוס חבר מביא חבר לא תקין (0–100)' });
         s.referralBonusIls = rb;
       }
+      if (body.minWithdrawIls !== undefined) {
+        const mw = cbParseMinWithdrawIls(body.minWithdrawIls);
+        if (mw === null) return sendJson(res, 400, { error: 'מינימום משיכה לא תקין (0–10000)' });
+        s.minWithdrawIls = mw;
+      }
+      if (body.usdIlsRate !== undefined) {
+        const rt = cbParseUsdIlsRate(body.usdIlsRate);
+        if (rt === null) return sendJson(res, 400, { error: 'שער דולר לא תקין (2–6)' });
+        s.usdIlsRate = rt;
+      }
       cashbackStore.save();
       return sendJson(res, 200, { ok: true, settings: s });
     }
@@ -5307,7 +5476,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.10.4',
+      version: '1.10.6',
       services: [
         { name: 'statusone', version: '1.8.0', basePath: '/' },
         { name: 'barber-queue', version: '1.0.0', basePath: '/api' },
@@ -5371,7 +5540,8 @@ if (require.main === module) {
 }
 module.exports = { server, cashbackStore, handleCashback, cbImportCsv, cbParseCsv, cbBalances, cbMapColumns, cbNormCode, cbBonuses, cbReferralInfo, cbResolveReferrer, cbAddCredit, cbInviteSig, cbInviteCheck, cbMakeInviteLink, CB_INVITE_VALID_DAYS, aeCall, aeSign, aeSyncOrders, aeGenerateLink, aeFindSubCode, aeConfigured, cbAeStatusJson,
   aeStartAutoSync, aeStopAutoSync, aeAutoSyncTick, aeAutoSyncState, aeSyncIntervalHours, AE_FIRST_SYNC_DELAY_MS,
-  tgCall, tgSend, tgSendPhoto, tgSendPhotoUpload, tgDownloadImage, tgLastDealDiag, tgReferralFooter, tgNotifyOwner, tgPostDeal, tgTrackedDealLink, tgDealText, tgDealCaption, tgStatusJson, tgState, tgGroupId, tgOwnerId, tgTokenSet, handleTelegramWebhook,
+  tgCall, tgSend, tgSendPhoto, tgSendPhotoUpload, tgDownloadImage, tgLastDealDiag, tgReferralFooter, tgNotifyOwner, tgPostDeal, tgTrackedDealLink, tgDealText, tgDealCaption, tgTranslateTitleToHebrew, tgTitleTranslationBody, tgStatusJson, tgState, tgGroupId, tgOwnerId, tgTokenSet, handleTelegramWebhook,
+  __setTitleTranslateTimeoutMs: (ms) => { const n = Number(ms); if (n > 0) tgTitleTranslateTimeoutMs = n; },
   aeFetchHotProducts, aeExtractProductArray, aeNormHotProduct, aeFindImageUrl, aeLooksLikeImageUrl, aeProductIdFromUrl, aeFetchProductInfo, tgAutoDealState, tgAutoDealStatusJson, tgPostOneAutoDeal, tgAutoDealTick, tgStartAutoDeals, tgStopAutoDeals, tgAutoDealSetEnabled, tgAutoDealSetLimit, tgAutoDealSetHours, tgHourLabel, TG_DEAL_TICK_MS, TG_DEAL_FIRST_DELAY_MS,
   __setAutoDealNow: (fn) => { tgDealNowFn = (typeof fn === 'function') ? fn : () => Date.now(); },
   __setTgTransport: (fn) => { tgTransport = fn; },

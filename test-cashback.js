@@ -59,7 +59,7 @@ const BADADMIN = { 'x-cashback-admin': 'wrong' };
     let r = await get(base, '/cashback/ping');
     check('ping ok', r.status === 200 && r.json.ok === true && r.json.cashback === 'ok');
     r = await get(base, '/health');
-    check('health כולל cashback', r.json.cashback === 'ok' && r.json.version === '1.10.4' && r.json.services.some(s => s.name === 'cashback') && r.json.services.some(s => s.name === 'aeApiAgent'));
+    check('health כולל cashback', r.json.cashback === 'ok' && r.json.version === '1.10.6' && r.json.services.some(s => s.name === 'cashback') && r.json.services.some(s => s.name === 'aeApiAgent'));
 
     // הרשמה
     r = await post(base, '/cashback/register', { name: 'ישראל כהן', phone: '0501234567' });
@@ -83,6 +83,16 @@ const BADADMIN = { 'x-cashback-admin': 'wrong' };
     check('ניהול עם קוד שגוי נדחה', r.status === 403);
     r = await get(base, '/cashback/admin/data', ADMIN);
     check('ניהול עם קוד נכון', r.status === 200 && r.json.settings.cashbackPercent === 50 && r.json.users.length === 2);
+
+    // ----- מינימום משיכה ושער דולר (1.10.5): ברירות מחדל -----
+    r = await get(base, '/cashback/config');
+    check('config: מינימום משיכה ברירת מחדל ₪50, שער 3.7', r.json.minWithdrawIls === 50 && r.json.usdIlsRate === 3.7, JSON.stringify(r.json));
+    r = await get(base, '/cashback/admin/data', ADMIN);
+    check('admin/data: הגדרות משיכה בברירת מחדל (50 / 3.7)', r.json.settings.minWithdrawIls === 50 && r.json.settings.usdIlsRate === 3.7, JSON.stringify(r.json.settings));
+    // מכבים את המינימום לזרימת הבדיקות הוותיקה (משיכות של דולרים בודדים) —
+    // האכיפה עצמה נבדקת במלואה בחלק הייעודי בהמשך הקובץ.
+    r = await post(base, '/cashback/admin/settings', { minWithdrawIls: 0 }, ADMIN);
+    check('admin/settings: כיבוי מינימום (0) נשמר', r.status === 200 && r.json.settings.minWithdrawIls === 0);
 
     // ייבוא CSV עם כותרות AliExpress (af / Order Amount / Commission)
     const csv = [
@@ -378,6 +388,72 @@ const BADADMIN = { 'x-cashback-admin': 'wrong' };
     const rows = mod.cbParseCsv('af,note,commission\n"CB-1001","a,b",12.5');
     check('cbParseCsv מירכאות', rows.length === 2 && rows[1][1] === 'a,b' && rows[1][2] === '12.5');
     check('cbNormCode', mod.cbNormCode('1001') === 'CB-1001' && mod.cbNormCode('cb-1001') === 'CB-1001');
+
+    // ----- מינימום משיכה (1.10.5): אכיפה, שמירה מדף ההגדרות ומהניהול -----
+    // משתמש חדש עם יתרה זמינה: ייבוא עמלה 40 באחוז הנוכחי (60) → זיכוי $24.
+    r = await post(base, '/cashback/register', { name: 'בודק משיכה', phone: '0509999998' });
+    check('הרשמת בודק משיכה', r.status === 200, JSON.stringify(r.json));
+    const wdCode = r.json.user.code, wdToken = r.json.token;
+    r = await post(base, '/cashback/admin/import', { csv: wdCode + ',200,40' }, ADMIN);
+    check('ייבוא לבודק המשיכה זיכה $24', r.status === 200 && r.json.credited === 1 && r.json.totalCredit === 24, JSON.stringify(r.json));
+    r = await post(base, '/cashback/admin/approve', {}, ADMIN);
+    check('אישור ממתינים לבודק המשיכה', r.status === 200);
+    r = await get(base, '/cashback/me?code=' + wdCode + '&token=' + wdToken);
+    check('לבודק המשיכה זמין $24', r.json.balances.available === 24, JSON.stringify(r.json.balances));
+
+    // הפעלת המינימום דרך הניהול + חשיפה ב־config
+    r = await post(base, '/cashback/admin/settings', { minWithdrawIls: 50, usdIlsRate: 3.7 }, ADMIN);
+    check('admin/settings: מינימום 50 ושער 3.7 נשמרו', r.status === 200 && r.json.settings.minWithdrawIls === 50 && r.json.settings.usdIlsRate === 3.7, JSON.stringify(r.json));
+    r = await get(base, '/cashback/config');
+    check('config: מינימום 50 ושער 3.7 חשופים לאפליקציה', r.json.minWithdrawIls === 50 && r.json.usdIlsRate === 3.7);
+    // ערכים פסולים נדחים; שער עם 3 ספרות עשרוניות תקין
+    r = await post(base, '/cashback/admin/settings', { minWithdrawIls: -5 }, ADMIN);
+    check('admin/settings: מינימום שלילי נדחה', r.status === 400);
+    r = await post(base, '/cashback/admin/settings', { minWithdrawIls: 10001 }, ADMIN);
+    check('admin/settings: מינימום מעל 10000 נדחה', r.status === 400);
+    r = await post(base, '/cashback/admin/settings', { usdIlsRate: 1.5 }, ADMIN);
+    check('admin/settings: שער מתחת ל־2 נדחה', r.status === 400);
+    r = await post(base, '/cashback/admin/settings', { usdIlsRate: 6.5 }, ADMIN);
+    check('admin/settings: שער מעל 6 נדחה', r.status === 400);
+    r = await post(base, '/cashback/admin/settings', { usdIlsRate: 3.755 }, ADMIN);
+    check('admin/settings: שער 3.755 (3 ספרות) נשמר', r.status === 200 && r.json.settings.usdIlsRate === 3.755);
+    r = await post(base, '/cashback/admin/settings', { usdIlsRate: 3.7 }, ADMIN);
+    check('admin/settings: שער חזרה ל־3.7', r.status === 200 && r.json.settings.usdIlsRate === 3.7);
+    r = await get(base, '/cashback/config');
+    check('אחרי ערכים פסולים ההגדרות נשארו 50 / 3.7', r.json.minWithdrawIls === 50 && r.json.usdIlsRate === 3.7);
+
+    // אכיפה: $10 × 3.7 = ₪37 < 50 → נדחה עם ההודעה בעברית; $14 × 3.7 = ₪51.8 → מתקבל
+    r = await post(base, '/cashback/withdraw', { code: wdCode, token: wdToken, amount: 10, method: 'bit' });
+    check('משיכה $10 (₪37) מתחת למינימום נדחית עם הודעה בעברית', r.status === 400 && r.json.error === 'אפשר למשוך רק מ־₪50 ומעלה' && r.json.minWithdrawIls === 50 && r.json.amountIls === 37, JSON.stringify(r.json));
+    r = await post(base, '/cashback/withdraw', { code: wdCode, token: wdToken, amount: 14, method: 'bit' });
+    check('משיכה $14 (₪51.8) מעל המינימום מתקבלת', r.status === 200 && r.json.withdrawal.status === 'pending' && r.json.balances.available === 10, JSON.stringify(r.json));
+
+    // דף ההגדרות: הכרטיס קיים עם הערכים הנוכחיים; קוד שגוי → 403;
+    // ערך פסול → דף שגיאה וכלום לא נשמר; שמירה תקינה עוברת ל־config.
+    pg = await getText(base, '/cashback/setup');
+    check('דף setup כולל כרטיס "משיכה ומטבע" עם הערכים (50 / 3.7)', pg.text.includes('action="/cashback/setup/withdraw-settings"') && pg.text.includes('name="minWithdrawIls"') && pg.text.includes('name="usdIlsRate"') && pg.text.includes('value="50"') && pg.text.includes('value="3.7"'));
+    let ws = await postForm(base, '/cashback/setup/withdraw-settings', { adminCode: 'wrong', minWithdrawIls: '80', usdIlsRate: '3.9' });
+    check('withdraw-settings עם קוד שגוי → 403', ws.status === 403, 'status=' + ws.status);
+    ws = await postForm(base, '/cashback/setup/withdraw-settings', { adminCode: 'test-admin', minWithdrawIls: '99999', usdIlsRate: '3.9' });
+    check('withdraw-settings מינימום פסול → 400 ודף שגיאה', ws.status === 400 && ws.text.includes('מינימום משיכה לא תקין'), 'status=' + ws.status);
+    ws = await postForm(base, '/cashback/setup/withdraw-settings', { adminCode: 'test-admin', minWithdrawIls: '100', usdIlsRate: '9' });
+    check('withdraw-settings שער פסול → 400 ודף שגיאה', ws.status === 400 && ws.text.includes('שער דולר לא תקין'), 'status=' + ws.status);
+    r = await get(base, '/cashback/config');
+    check('אחרי ערכים פסולים ב־setup ההגדרות לא השתנו (50 / 3.7)', r.json.minWithdrawIls === 50 && r.json.usdIlsRate === 3.7);
+    ws = await postForm(base, '/cashback/setup/withdraw-settings', { adminCode: 'test-admin', minWithdrawIls: '100', usdIlsRate: '3.9' });
+    check('withdraw-settings תקין → נשמר', ws.status === 200 && ws.text.includes('הגדרות המשיכה נשמרו'), 'status=' + ws.status);
+    r = await get(base, '/cashback/config');
+    check('config אחרי setup: מינימום 100, שער 3.9', r.json.minWithdrawIls === 100 && r.json.usdIlsRate === 3.9, JSON.stringify(r.json));
+    // שדה ריק ב־setup = בלי שינוי
+    ws = await postForm(base, '/cashback/setup/withdraw-settings', { adminCode: 'test-admin', minWithdrawIls: '', usdIlsRate: '' });
+    check('withdraw-settings שדות ריקים → נשמר בלי שינוי', ws.status === 200);
+    r = await get(base, '/cashback/config');
+    check('אחרי שדות ריקים ההגדרות נשארו 100 / 3.9', r.json.minWithdrawIls === 100 && r.json.usdIlsRate === 3.9);
+    // מינימום 0 מכבה את האכיפה לגמרי — גם משיכה קטנה עוברת
+    r = await post(base, '/cashback/admin/settings', { minWithdrawIls: 0, usdIlsRate: 3.7 }, ADMIN);
+    check('admin/settings: מינימום 0 (כבוי) נשמר', r.status === 200 && r.json.settings.minWithdrawIls === 0);
+    r = await post(base, '/cashback/withdraw', { code: wdCode, token: wdToken, amount: 1, method: 'bit' });
+    check('מינימום 0: משיכה קטנה של $1 מתקבלת', r.status === 200 && r.json.withdrawal.status === 'pending', JSON.stringify(r.json));
   } finally {
     await close(mod);
     fs.rmSync(dir, { recursive: true, force: true });

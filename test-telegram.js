@@ -22,6 +22,7 @@ function freshServer(dataDir, opts) {
   process.env.CASHBACK_ADMIN_CODE = 'test-admin';
   delete process.env.NODE_ENV;
   delete process.env.GEMINI_API_KEY;
+  if (opts.geminiKey) process.env.GEMINI_API_KEY = opts.geminiKey;
   delete process.env.RENDER_EXTERNAL_URL;
   if (opts.token) process.env.TELEGRAM_BOT_TOKEN = TG_TOKEN; else delete process.env.TELEGRAM_BOT_TOKEN;
   if (opts.groupId) process.env.TELEGRAM_GROUP_ID = opts.groupId; else delete process.env.TELEGRAM_GROUP_ID;
@@ -88,7 +89,7 @@ function orderListResponse(orders) {
     const base = await listen(mod);
     try {
       let r = await get(base, '/health');
-      check('health 1.10.4 + telegramBot not-configured', r.json.version === '1.10.4' && r.json.telegramBot === 'not-configured' && r.json.services.some(s => s.name === 'telegramBot'), JSON.stringify(r.json.version) + '/' + r.json.telegramBot);
+      check('health 1.10.6 + telegramBot not-configured', r.json.version === '1.10.6' && r.json.telegramBot === 'not-configured' && r.json.services.some(s => s.name === 'telegramBot'), JSON.stringify(r.json.version) + '/' + r.json.telegramBot);
       r = await get(base, '/cashback/telegram-status');
       check('telegram-status בלי קוד ניהול → 403', r.status === 403);
       r = await get(base, '/cashback/telegram-status?admin=test-admin');
@@ -167,6 +168,9 @@ function orderListResponse(orders) {
       const code = r.json.user.code, token = r.json.token;
       await post(base, '/cashback/admin/import', { csv: code + ',100,20' }, ADMIN);
       await post(base, '/cashback/admin/approve', {}, ADMIN);
+      // מינימום המשיכה (1.10.5, ברירת מחדל ₪50) היה חוסם את משיכת ה־$10
+      // של הבדיקה הזו — מכבים אותו כאן; האכיפה נבדקת ב־test-cashback.js.
+      await post(base, '/cashback/admin/settings', { minWithdrawIls: 0 }, ADMIN);
       calls.length = 0;
       r = await post(base, '/cashback/withdraw', { code, token, amount: 10, method: 'bit' });
       check('משיכה נוצרה', r.status === 200 && r.json.ok === true, JSON.stringify(r.json));
@@ -903,6 +907,167 @@ function orderListResponse(orders) {
       const rm = await mod.tgPostOneAutoDeal({ manual: true });
       check('חלק ט: ידני ב־07:00 — מפרסם בכל זאת (עקיפת בעלים)', !!rm && rm.posted === 1 && sendsTo(calls, '-100222333').length === 1, JSON.stringify(rm));
     } finally { await close(mod); mod.__setAutoDealNow(null); }
+  }
+
+  // ---------- חלק י: כותרות מבצעים בעברית דרך Gemini (1.10.6) ----------
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-j-'));
+    const mod = freshServer(dir, { token: true, groupId: '-100222333', ownerId: '555', aeKeys: true, geminiKey: 'test-gemini-key' });
+    const calls = [];
+    mod.__setTgTransport(fakeTg(calls));
+    const HE_MAP = {
+      'Wireless Bluetooth Earbuds Pro': 'אוזניות בלוטות אלחוטיות פרו',
+      'Fast Charger USB-C 65W': 'מטען מהיר USB-C 65W',
+      'My English Deal Title': 'כותרת המבצע שלי'
+    };
+    let geminiCalls = 0;
+    mod.__setGeminiTransport(async (bodyObj) => {
+      geminiCalls++;
+      const promptText = bodyObj.contents[0].parts[0].text;
+      const srcTitle = promptText.slice(promptText.lastIndexOf('\n') + 1);
+      const he = HE_MAP[srcTitle] || srcTitle;
+      return { status: 200, body: JSON.stringify({ candidates: [{ content: { parts: [{ text: he }] } }] }) };
+    });
+    const PRODUCTS = [
+      { product_id: 100500111, product_title: 'Wireless Bluetooth Earbuds Pro', product_detail_url: 'https://www.aliexpress.com/item/100500111.html', target_sale_price: '15.99', target_sale_price_currency: 'USD', product_main_image_url: 'https://ae01.alicdn.com/earbuds.jpg' },
+      { product_id: 100500222, product_title: 'Fast Charger USB-C 65W', product_detail_url: 'https://www.aliexpress.com/item/100500222.html', target_sale_price: '9.49', target_sale_price_currency: 'USD' }
+    ];
+    mod.__setAeTransport(async (url, bodyStr) => {
+      const params = Object.fromEntries(new URLSearchParams(bodyStr));
+      if (params.method === 'aliexpress.affiliate.product.query') {
+        if (params.product_ids) {
+          const one = [{ product_id: 100500999, product_title: 'Enriched English Title', product_detail_url: 'https://www.aliexpress.com/item/100500999.html', target_sale_price: '7.77', target_sale_price_currency: 'USD', product_main_image_url: 'https://ae01.alicdn.com/enriched.jpg' }];
+          return JSON.stringify({ aliexpress_affiliate_product_query_response: { resp_result: { resp_code: 200, resp_msg: 'success', result: { current_page_no: 1, current_record_count: 1, total_record_count: 1, products: { product: one } } } } });
+        }
+        return JSON.stringify({ aliexpress_affiliate_product_query_response: { resp_result: { resp_code: 200, resp_msg: 'success', result: { current_page_no: 1, current_record_count: PRODUCTS.length, total_record_count: PRODUCTS.length, products: { product: PRODUCTS } } } } });
+      }
+      if (params.method === 'aliexpress.affiliate.link.generate') {
+        const src = String(params.urls || '');
+        const id = (src.match(/(\d{6,})/) || [])[1] || 'x';
+        return JSON.stringify({ aliexpress_affiliate_link_generate_response: { resp_result: { resp_code: 200, result: { promotion_links: { promotion_link: [{ promotion_link: 'https://s.click.aliexpress.com/e/_deal' + id, source_value: src }] } } } } });
+      }
+      return orderListResponse([]);
+    });
+    const base = await listen(mod);
+    try {
+      // יחידה: גוף הבקשה ל־Gemini — הנחיית תרגום עם הכותרת
+      const body = mod.tgTitleTranslationBody('Wireless Bluetooth Earbuds Pro');
+      const promptText = body.contents[0].parts[0].text;
+      check('חלק י: הנחיית התרגום — כותרת + עברית + רק הכותרת', promptText.includes('Wireless Bluetooth Earbuds Pro') && promptText.includes('Hebrew') && promptText.includes('ONLY the translated title'), promptText.slice(0, 120));
+      // יחידה: כותרת שכבר בעברית — לא מתורגמת ולא קוראת ל־Gemini
+      const heOut = await mod.tgTranslateTitleToHebrew('כותרת בעברית לגמרי', '555000111');
+      check('חלק י: כותרת עברית נשארת כמו שהיא, בלי קריאת Gemini', heOut === 'כותרת בעברית לגמרי' && geminiCalls === 0, heOut + '/' + geminiCalls);
+      // אוטומטי 1: מוצר עם תמונה — הכיתוב בעברית
+      const r1 = await mod.tgPostOneAutoDeal({ manual: true });
+      const ph1 = photosTo(calls, '-100222333');
+      check('חלק י: מבצע אוטומטי — פורסם עם תמונה', !!r1 && r1.posted === 1 && ph1.length === 1, JSON.stringify(r1) + ' / ' + JSON.stringify(calls.map(c => c.method)));
+      if (ph1.length) check('חלק י: הכיתוב בעברית, בלי האנגלית', ph1[0].payload.caption.includes('אוזניות בלוטות אלחוטיות פרו') && ph1[0].payload.caption.includes('$15.99') && !ph1[0].payload.caption.includes('Wireless Bluetooth'), ph1[0].payload.caption);
+      check('חלק י: Gemini נקרא פעם אחת', geminiCalls === 1, 'calls=' + geminiCalls);
+      // אוטומטי 2: מוצר בלי תמונה — טקסט בעברית
+      calls.length = 0;
+      const r2 = await mod.tgPostOneAutoDeal({ manual: true });
+      const tx2 = sendsTo(calls, '-100222333');
+      check('חלק י: מבצע אוטומטי שני — טקסט בעברית', !!r2 && r2.posted === 1 && tx2.length === 1 && tx2[0].payload.text.includes('מטען מהיר USB-C 65W') && !tx2[0].payload.text.includes('Fast Charger'), JSON.stringify(r2) + ' / ' + JSON.stringify(calls));
+      check('חלק י: Gemini נקרא פעמיים', geminiCalls === 2, 'calls=' + geminiCalls);
+      // מטמון: אותו מוצר מתפרסם שוב — בלי קריאת Gemini חדשה
+      mod.cashbackStore.data.autoDeals.posted = [];
+      calls.length = 0;
+      const r3 = await mod.tgPostOneAutoDeal({ manual: true });
+      const ph3 = photosTo(calls, '-100222333');
+      check('חלק י: פרסום חוזר של אותו מוצר — מהמטמון, בלי קריאת Gemini', !!r3 && r3.posted === 1 && ph3.length === 1 && ph3[0].payload.caption.includes('אוזניות בלוטות אלחוטיות פרו') && geminiCalls === 2, JSON.stringify(r3) + ' / calls=' + geminiCalls);
+      check('חלק י: המטמון נשמר ב־store לפי מזהה מוצר', !!(mod.cashbackStore.data.titleTranslations && mod.cashbackStore.data.titleTranslations['id:100500111'] && mod.cashbackStore.data.titleTranslations['id:100500111'].he === 'אוזניות בלוטות אלחוטיות פרו'), JSON.stringify(mod.cashbackStore.data.titleTranslations || {}));
+      // ידני: שורת כותרת באנגלית שהבעלים כתב — מתורגמת בפרסום
+      calls.length = 0;
+      await webhook(base, { message: { message_id: 9, chat: { id: 555, type: 'private' }, from: { id: 555 }, text: 'https://www.aliexpress.com/item/100500999.html\nMy English Deal Title\n$3.33' } });
+      await tick();
+      const phM = photosTo(calls, '-100222333');
+      check('חלק י: מבצע ידני — פורסם עם תמונה', phM.length === 1, JSON.stringify(calls.map(c => c.method)));
+      if (phM.length) check('חלק י: ידני — הכיתוב בעברית עם המחיר של הבעלים', phM[0].payload.caption.includes('כותרת המבצע שלי') && phM[0].payload.caption.includes('$3.33') && !phM[0].payload.caption.includes('My English Deal Title'), phM[0].payload.caption);
+      check('חלק י: ידני — Gemini נקרא גם בשבילו (3 סה"כ)', geminiCalls === 3, 'calls=' + geminiCalls);
+    } finally { await close(mod); }
+  }
+
+  // ---------- חלק י (המשך): כשלי תרגום — הפרסום יוצא עם הכותרת האנגלית ----------
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-j2-'));
+    const mod = freshServer(dir, { token: true, groupId: '-100222333', ownerId: '555', aeKeys: true, geminiKey: 'test-gemini-key' });
+    mod.__setTitleTranslateTimeoutMs(300);
+    const calls = [];
+    mod.__setTgTransport(fakeTg(calls));
+    mod.__setAeTransport(async (url, bodyStr) => {
+      const params = Object.fromEntries(new URLSearchParams(bodyStr));
+      if (params.method === 'aliexpress.affiliate.link.generate') {
+        const src = String(params.urls || '');
+        const id = (src.match(/(\d{6,})/) || [])[1] || 'x';
+        return JSON.stringify({ aliexpress_affiliate_link_generate_response: { resp_result: { resp_code: 200, result: { promotion_links: { promotion_link: [{ promotion_link: 'https://s.click.aliexpress.com/e/_deal' + id, source_value: src }] } } } } });
+      }
+      return orderListResponse([]);
+    });
+    let mode = 'http500';
+    mod.__setGeminiTransport(async (bodyObj) => {
+      const promptText = bodyObj.contents[0].parts[0].text;
+      const srcTitle = promptText.slice(promptText.lastIndexOf('\n') + 1);
+      if (mode === 'http500') return { status: 500, body: 'Internal Server Error' };
+      if (mode === 'throw') throw new Error('network down');
+      if (mode === 'empty') return { status: 200, body: JSON.stringify({ candidates: [{ content: { parts: [{ text: '   ' }] } }] }) };
+      if (mode === 'english') return { status: 200, body: JSON.stringify({ candidates: [{ content: { parts: [{ text: srcTitle }] } }] }) };
+      if (mode === 'toolong') return { status: 200, body: JSON.stringify({ candidates: [{ content: { parts: [{ text: 'כותרת ארוכה מדי '.repeat(60) }] } }] }) };
+      if (mode === 'hang') return new Promise(() => {});
+      return { status: 200, body: JSON.stringify({ candidates: [{ content: { parts: [{ text: 'אוזניות בלוטות אלחוטיות פרו' }] } }] }) };
+    });
+    const base = await listen(mod);
+    try {
+      const deal = { url: 'https://www.aliexpress.com/item/100500111.html', title: 'Wireless Bluetooth Earbuds Pro', price: '$15.99', productId: '100500111' };
+      const modes = [['http500', 'שגיאת HTTP'], ['throw', 'חריגת רשת'], ['empty', 'תשובה ריקה'], ['english', 'תוצאה בלי עברית'], ['toolong', 'תוצאה ארוכה מדי']];
+      for (const [m, label] of modes) {
+        mode = m;
+        calls.length = 0;
+        await mod.tgPostDeal(Object.assign({}, deal));
+        const tx = sendsTo(calls, '-100222333');
+        check('חלק י: כשל תרגום (' + label + ') — הפרסום יוצא עם הכותרת האנגלית', tx.length === 1 && tx[0].payload.text.includes('Wireless Bluetooth Earbuds Pro'), JSON.stringify(calls.map(c => c.method)));
+      }
+      // timeout: התחבורה לא עונה בכלל — הפרסום עדיין יוצא, ובזמן סביר
+      mode = 'hang';
+      calls.length = 0;
+      const t0 = Date.now();
+      await mod.tgPostDeal(Object.assign({}, deal));
+      const elapsed = Date.now() - t0;
+      const txH = sendsTo(calls, '-100222333');
+      check('חלק י: timeout בתרגום — הפרסום יוצא עם האנגלית ולא נתקע', txH.length === 1 && txH[0].payload.text.includes('Wireless Bluetooth Earbuds Pro') && elapsed < 5000, 'elapsed=' + elapsed);
+      // הכשלים לא נשמרו במטמון — ניסיון תקין אחריהם מתרגם כרגיל
+      mode = 'ok';
+      calls.length = 0;
+      await mod.tgPostDeal(Object.assign({}, deal));
+      const txOk = sendsTo(calls, '-100222333');
+      check('חלק י: אחרי כשלים — תרגום תקין עובד (הכשלים לא נלכדו במטמון)', txOk.length === 1 && txOk[0].payload.text.includes('אוזניות בלוטות אלחוטיות פרו'), txOk.length ? txOk[0].payload.text : JSON.stringify(calls));
+    } finally { await close(mod); }
+  }
+
+  // ---------- חלק י (המשך): בלי מפתח Gemini בשרת — שום תרגום, שום קריסה ----------
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-j3-'));
+    const mod = freshServer(dir, { token: true, groupId: '-100222333', ownerId: '555', aeKeys: true });
+    const calls = [];
+    mod.__setTgTransport(fakeTg(calls));
+    mod.__setAeTransport(async (url, bodyStr) => {
+      const params = Object.fromEntries(new URLSearchParams(bodyStr));
+      if (params.method === 'aliexpress.affiliate.link.generate') {
+        const src = String(params.urls || '');
+        const id = (src.match(/(\d{6,})/) || [])[1] || 'x';
+        return JSON.stringify({ aliexpress_affiliate_link_generate_response: { resp_result: { resp_code: 200, result: { promotion_links: { promotion_link: [{ promotion_link: 'https://s.click.aliexpress.com/e/_deal' + id, source_value: src }] } } } } });
+      }
+      return orderListResponse([]);
+    });
+    let geminiCalls = 0;
+    mod.__setGeminiTransport(async () => { geminiCalls++; return { status: 200, body: '{}' }; });
+    const base = await listen(mod);
+    try {
+      const out = await mod.tgTranslateTitleToHebrew('Some English Title', '999111');
+      check('חלק י: בלי מפתח Gemini — הכותרת חוזרת כמו שהיא', out === 'Some English Title' && geminiCalls === 0, out + '/' + geminiCalls);
+      await mod.tgPostDeal({ url: 'https://www.aliexpress.com/item/100500111.html', title: 'Wireless Bluetooth Earbuds Pro', price: '$15.99', productId: '100500111' });
+      const tx = sendsTo(calls, '-100222333');
+      check('חלק י: בלי מפתח — הפרסום באנגלית ובלי קריאת Gemini', tx.length === 1 && tx[0].payload.text.includes('Wireless Bluetooth Earbuds Pro') && geminiCalls === 0, JSON.stringify(calls.map(c => c.method)));
+    } finally { await close(mod); }
   }
 
   console.log('\nתוצאה: ' + pass + ' עברו, ' + fail + ' נכשלו');
