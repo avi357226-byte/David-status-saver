@@ -98,7 +98,7 @@ const gabaiStore = new JsonStore(path.join(DATA_DIR, 'gabai'),
 const guardStore = new JsonStore(path.join(DATA_DIR, 'guard'),
   { users: [], alerts: [] }, []);
 const cashbackStore = new JsonStore(path.join(DATA_DIR, 'cashback'),
-  { users: [], credits: [], withdrawals: [], settings: { cashbackPercent: 50 }, nextCode: 1001 }, []);
+  { users: [], credits: [], withdrawals: [], settings: { cashbackPercent: 50, affiliateLink: '', trackingParam: 'af' }, nextCode: 1001 }, []);
 
 // ---------- עזרים משותפים ----------
 const now = () => Date.now();
@@ -2982,10 +2982,28 @@ async function handleGuard(req, res, url) {
 // ⚠️ שיוך קנייה למשתמש תלוי בכך ש־AliExpress מכבדת את פרמטר af ומציגה אותו
 // בדוחות — מאומת רק בקניית בדיקה אמיתית. אין אימות SMS: מי שיודע קוד+טוקן
 // של אחר רואה את יתרותיו (אותה מגבלת מצב־בדיקה כמו שאר השירותים).
+// חדש ב־1.9.1: קישור השותפים של דוד + שם פרמטר המעקב נשמרים בהגדרות השרת
+// (דוד מגדיר אותם בדף הניהול), והאפליקציות מושכות אותם מ־GET /cashback/config —
+// כך כל משתמש מקבל את הקישור, לא רק המכשיר שבו דוד הדביק אותו מקומית.
 const CASHBACK_ADMIN_CODE = process.env.CASHBACK_ADMIN_CODE || 'dev'; // ברירת מחדל dev כמו שאר השירותים — חובה להגדיר ב־Render!
 function cbUsers() { return cashbackStore.data.users; }
 function cbCredits() { return cashbackStore.data.credits; }
 function cbWithdrawals() { return cashbackStore.data.withdrawals; }
+// הגדרות השירות, עם מילוי שדות חסרים מנתונים ישנים (לפני 1.9.1 לא היו
+// affiliateLink/trackingParam בדיסק, וה־JsonStore מחליף את אובייקט ההגדרות כולו).
+function cbSettings() {
+  const s = cashbackStore.data.settings || (cashbackStore.data.settings = {});
+  if (typeof s.cashbackPercent !== 'number') s.cashbackPercent = 50;
+  if (typeof s.affiliateLink !== 'string') s.affiliateLink = '';
+  if (typeof s.trackingParam !== 'string' || !s.trackingParam.trim()) s.trackingParam = 'af';
+  return s;
+}
+// מה שהאפליקציה רשאית לראות: קישור השותפים (או null אם דוד עוד לא הגדיר) + שם הפרמטר.
+function cbPublicConfig() {
+  const s = cbSettings();
+  const link = String(s.affiliateLink || '').trim();
+  return { affiliateLink: link ? link : null, trackingParam: s.trackingParam };
+}
 function cbRound(n) { return Math.round((Number(n) || 0) * 100) / 100; }
 function cbUserByPhone(phone) { return cbUsers().find(u => u.phone === phone) || null; }
 function cbNormCode(code) {
@@ -3105,8 +3123,12 @@ td,th{border:1px solid #444;padding:6px 8px;text-align:right}
 </div>
 <div class="card">
 <h2>הגדרות</h2>
-<label>אחוז החזר למשתמש מהעמלה: <input type="number" id="pct" min="0" max="100" step="1" size="5"> %</label>
+<label>אחוז החזר למשתמש מהעמלה: <input type="number" id="pct" min="0" max="100" step="1" size="5"> %</label><br>
+<label>קישור שותפים לדוגמה (מ־AliExpress Portals):<br><input type="text" id="affLink" size="70" dir="ltr" style="width:98%"></label><br>
+<label>שם פרמטר מעקב: <input type="text" id="trackParam" size="12" dir="ltr"> (ברירת מחדל af)</label>
+<p>הקישור והפרמטר נשמרים בשרת, וכל האפליקציות מושכות אותם לבד — כך החנות פתוחה אצל כל המשתמשים, לא רק בטלפון שלך.</p>
 <button onclick="saveSettings()">שמור הגדרות</button>
+<div id="settingsMsg" class="msg"></div>
 </div>
 <div class="card">
 <h2>העלאת דוח עמלות (CSV מ־AliExpress Portals)</h2>
@@ -3147,6 +3169,8 @@ async function loadData(){
     const d = await api('GET', '/cashback/admin/data');
     msg.textContent = 'מחובר ✓';
     document.getElementById('pct').value = d.settings.cashbackPercent;
+    document.getElementById('affLink').value = d.settings.affiliateLink || '';
+    document.getElementById('trackParam').value = d.settings.trackingParam || 'af';
     let h = '<table><tr><th>קוד</th><th>שם</th><th>טלפון</th><th>ממתין</th><th>זמין</th><th>שולם</th></tr>';
     d.users.forEach(function(u){ h += '<tr><td>' + u.code + '</td><td>' + u.name + '</td><td>' + u.phone + '</td><td>' + fmt(u.balances.pending) + '</td><td>' + fmt(u.balances.available) + '</td><td>' + fmt(u.balances.paidTotal) + '</td></tr>'; });
     document.getElementById('users').innerHTML = h + '</table>';
@@ -3159,8 +3183,14 @@ async function loadData(){
   } catch (e) { msg.innerHTML = '<span class="err">' + e.message + '</span>'; }
 }
 async function saveSettings(){
-  try { await api('POST', '/cashback/admin/settings', { percent: Number(document.getElementById('pct').value) }); alert('נשמר'); }
-  catch (e) { alert(e.message); }
+  const out = document.getElementById('settingsMsg');
+  try {
+    const r = await api('POST', '/cashback/admin/settings', { percent: Number(document.getElementById('pct').value), affiliateLink: document.getElementById('affLink').value.trim(), trackingParam: document.getElementById('trackParam').value.trim() || 'af' });
+    document.getElementById('affLink').value = r.settings.affiliateLink || '';
+    document.getElementById('trackParam').value = r.settings.trackingParam || 'af';
+    out.textContent = 'נשמר ✓ — האפליקציות ימשכו את הקישור מהשרת.';
+  }
+  catch (e) { out.innerHTML = '<span class="err">' + e.message + '</span>'; }
 }
 async function importCsv(){
   const file = document.getElementById('csvFile').files[0];
@@ -3190,6 +3220,12 @@ async function handleCashback(req, res, url) {
   try {
     if (req.method === 'GET' && p === '/cashback/ping') {
       return sendJson(res, 200, { ok: true, cashback: 'ok' });
+    }
+
+    // תצורה ציבורית לקריאה בלבד: קישור השותפים של דוד (מההגדרות בשרת) + שם
+    // פרמטר המעקב. האפליקציה מושכת את זה כדי שכל משתמש יקבל את הקישור.
+    if (req.method === 'GET' && p === '/cashback/config') {
+      return sendJson(res, 200, Object.assign({ ok: true }, cbPublicConfig()));
     }
 
     if (req.method === 'GET' && p === '/cashback/admin') {
@@ -3255,17 +3291,32 @@ async function handleCashback(req, res, url) {
         .map(c => ({ id: c.id, userCode: c.userCode, userName: nameOf(c.userCode), orderAmount: c.orderAmount, commission: c.commission, creditAmount: c.creditAmount, createdAt: c.createdAt }));
       const pendingWithdrawals = cbWithdrawals().filter(w => w.status === 'pending')
         .map(w => ({ id: w.id, userCode: w.userCode, userName: nameOf(w.userCode), userPhone: phoneOf(w.userCode), amount: w.amount, method: w.method, createdAt: w.createdAt }));
-      return sendJson(res, 200, { ok: true, settings: cashbackStore.data.settings, users, pendingCredits, pendingWithdrawals });
+      return sendJson(res, 200, { ok: true, settings: cbSettings(), users, pendingCredits, pendingWithdrawals });
     }
 
     if (req.method === 'POST' && p === '/cashback/admin/settings') {
       const body = await readBody(req, MAX_BODY_CASHBACK);
       if (!cbAdminOk(req, body, url)) return sendJson(res, 403, { error: 'קוד ניהול שגוי' });
-      const pct = Number(body.percent);
-      if (isNaN(pct) || pct < 0 || pct > 100) return sendJson(res, 400, { error: 'אחוז לא תקין (0–100)' });
-      cashbackStore.data.settings.cashbackPercent = pct;
+      const s = cbSettings();
+      // כל שדה נעדכן רק אם נשלח — כך שמירת האחוז לא מוחקת את הקישור ולהפך.
+      if (body.percent !== undefined) {
+        const pct = Number(body.percent);
+        if (isNaN(pct) || pct < 0 || pct > 100) return sendJson(res, 400, { error: 'אחוז לא תקין (0–100)' });
+        s.cashbackPercent = pct;
+      }
+      if (body.affiliateLink !== undefined) {
+        const link = String(body.affiliateLink || '').trim();
+        if (link && !/^https?:\/\//i.test(link)) return sendJson(res, 400, { error: 'קישור שותפים לא תקין — צריך להתחיל ב־http' });
+        if (link.length > 2000) return sendJson(res, 400, { error: 'הקישור ארוך מדי' });
+        s.affiliateLink = link;
+      }
+      if (body.trackingParam !== undefined) {
+        const tp = String(body.trackingParam || '').trim();
+        if (!/^[A-Za-z0-9_\-]{1,30}$/.test(tp)) return sendJson(res, 400, { error: 'שם פרמטר מעקב לא תקין' });
+        s.trackingParam = tp;
+      }
       cashbackStore.save();
-      return sendJson(res, 200, { ok: true, settings: cashbackStore.data.settings });
+      return sendJson(res, 200, { ok: true, settings: s });
     }
 
     if (req.method === 'POST' && p === '/cashback/admin/import') {
@@ -3273,7 +3324,7 @@ async function handleCashback(req, res, url) {
       if (!cbAdminOk(req, body, url)) return sendJson(res, 403, { error: 'קוד ניהול שגוי' });
       const csvText = typeof body.csv === 'string' ? body.csv : '';
       if (!csvText.trim()) return sendJson(res, 400, { error: 'לא התקבל תוכן CSV' });
-      const result = cbImportCsv(csvText, cashbackStore.data.settings.cashbackPercent);
+      const result = cbImportCsv(csvText, cbSettings().cashbackPercent);
       return sendJson(res, 200, Object.assign({ ok: true }, result));
     }
 
@@ -3318,7 +3369,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.9.0',
+      version: '1.9.1',
       services: [
         { name: 'statusone', version: '1.8.0', basePath: '/' },
         { name: 'barber-queue', version: '1.0.0', basePath: '/api' },

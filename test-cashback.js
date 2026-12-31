@@ -46,7 +46,7 @@ const BADADMIN = { 'x-cashback-admin': 'wrong' };
     let r = await get(base, '/cashback/ping');
     check('ping ok', r.status === 200 && r.json.ok === true && r.json.cashback === 'ok');
     r = await get(base, '/health');
-    check('health כולל cashback', r.json.cashback === 'ok' && r.json.version === '1.9.0' && r.json.services.some(s => s.name === 'cashback'));
+    check('health כולל cashback', r.json.cashback === 'ok' && r.json.version === '1.9.1' && r.json.services.some(s => s.name === 'cashback'));
 
     // הרשמה
     r = await post(base, '/cashback/register', { name: 'ישראל כהן', phone: '0501234567' });
@@ -123,10 +123,42 @@ const BADADMIN = { 'x-cashback-admin': 'wrong' };
     r = await post(base, '/cashback/admin/import', { csv: 'CB-1002,400,20' }, ADMIN);
     check('ייבוא בלי כותרות מזכה 25%', r.status === 200 && r.json.credited === 1 && r.json.totalCredit === 5);
 
+    // ----- config ציבורי: קישור שותפים מהשרת (1.9.1) -----
+    r = await get(base, '/cashback/config');
+    check('config ריק: affiliateLink הוא null, פרמטר af', r.status === 200 && r.json.affiliateLink === null && r.json.trackingParam === 'af', JSON.stringify(r.json));
+    // הגדרת קישור עם קוד ניהול שגוי נדחית
+    r = await post(base, '/cashback/admin/settings', { affiliateLink: 'https://s.click.aliexpress.com/e/_abc' }, BADADMIN);
+    check('הגדרת קישור עם קוד שגוי נדחית', r.status === 403);
+    r = await get(base, '/cashback/config');
+    check('אחרי ניסיון שגוי ה־config עדיין ריק', r.json.affiliateLink === null);
+    // קישור לא תקין (לא http) נדחה
+    r = await post(base, '/cashback/admin/settings', { affiliateLink: 'aliexpress.com/item' }, ADMIN);
+    check('קישור בלי http נדחה', r.status === 400);
+    // הגדרה תקינה דרך הניהול
+    r = await post(base, '/cashback/admin/settings', { affiliateLink: 'https://s.click.aliexpress.com/e/_oFq8Zt2', trackingParam: 'af' }, ADMIN);
+    check('הגדרת קישור בשרת', r.status === 200 && r.json.settings.affiliateLink === 'https://s.click.aliexpress.com/e/_oFq8Zt2' && r.json.settings.trackingParam === 'af', JSON.stringify(r.json));
+    r = await get(base, '/cashback/config');
+    check('config מחזיר את הקישור מהשרת', r.status === 200 && r.json.affiliateLink === 'https://s.click.aliexpress.com/e/_oFq8Zt2' && r.json.trackingParam === 'af');
+    // שמירת אחוז בלבד לא מוחקת את הקישור
+    r = await post(base, '/cashback/admin/settings', { percent: 40 }, ADMIN);
+    check('שמירת אחוז שומרת קישור', r.status === 200 && r.json.settings.cashbackPercent === 40 && r.json.settings.affiliateLink === 'https://s.click.aliexpress.com/e/_oFq8Zt2');
+    // שינוי שם פרמטר
+    r = await post(base, '/cashback/admin/settings', { trackingParam: 'aff_sub' }, ADMIN);
+    check('שינוי שם פרמטר', r.status === 200 && r.json.settings.trackingParam === 'aff_sub');
+    r = await get(base, '/cashback/config');
+    check('config עם פרמטר חדש וקישור קיים', r.json.trackingParam === 'aff_sub' && r.json.affiliateLink === 'https://s.click.aliexpress.com/e/_oFq8Zt2');
+    // שם פרמטר פסול נדחה
+    r = await post(base, '/cashback/admin/settings', { trackingParam: 'a b&c' }, ADMIN);
+    check('שם פרמטר פסול נדחה', r.status === 400);
+    // ניהול data כולל את הקישור
+    r = await get(base, '/cashback/admin/data', ADMIN);
+    check('admin/data כולל קישור ופרמטר', r.json.settings.affiliateLink === 'https://s.click.aliexpress.com/e/_oFq8Zt2' && r.json.settings.trackingParam === 'aff_sub');
+
     // דף ניהול HTML נטען
     const page = await fetch(base + '/cashback/admin');
     const html = await page.text();
     check('דף ניהול HTML', page.status === 200 && html.includes('ניהול קאשבק'));
+    check('דף ניהול כולל שדות קישור שותפים ופרמטר', html.includes('id="affLink"') && html.includes('id="trackParam"'));
 
     // יחידה: מפרק CSV עם מירכאות ופסיק בתוך שדה
     const rows = mod.cbParseCsv('af,note,commission\n"CB-1001","a,b",12.5');
