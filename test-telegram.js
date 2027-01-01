@@ -89,7 +89,7 @@ function orderListResponse(orders) {
     const base = await listen(mod);
     try {
       let r = await get(base, '/health');
-      check('health 1.11.2 + telegramBot not-configured', r.json.version === '1.11.3' && r.json.telegramBot === 'not-configured' && r.json.services.some(s => s.name === 'telegramBot'), JSON.stringify(r.json.version) + '/' + r.json.telegramBot);
+      check('health 1.11.2 + telegramBot not-configured', r.json.version === '1.11.4' && r.json.telegramBot === 'not-configured' && r.json.services.some(s => s.name === 'telegramBot'), JSON.stringify(r.json.version) + '/' + r.json.telegramBot);
       r = await get(base, '/cashback/telegram-status');
       check('telegram-status בלי קוד ניהול → 403', r.status === 403);
       r = await get(base, '/cashback/telegram-status?admin=test-admin');
@@ -112,6 +112,7 @@ function orderListResponse(orders) {
     const calls = [];
     mod.__setTgTransport(fakeTg(calls));
     const base = await listen(mod);
+    mod.tgAutoDealSetDealsTo('group'); // 1.11.4: החלק הזה בודק את התנהגות הקבוצה הוותיקה
     try {
       let r = await get(base, '/health');
       check('health: telegramBot ok', r.json.telegramBot === 'ok');
@@ -196,6 +197,7 @@ function orderListResponse(orders) {
     const calls = [];
     mod.__setTgTransport(fakeTg(calls));
     const base = await listen(mod);
+    mod.tgAutoDealSetDealsTo('group'); // 1.11.4: החלק הזה בודק את התנהגות הקבוצה הוותיקה
     try {
       let r = await get(base, '/cashback/telegram-status?admin=test-admin');
       check('בלי env: groupId=null, ownerIdSet=false', r.json.groupId === null && r.json.groupIdSource === null && r.json.ownerIdSet === false, JSON.stringify(r.json));
@@ -244,6 +246,7 @@ function orderListResponse(orders) {
       ]);
     });
     const base = await listen(mod);
+    mod.tgAutoDealSetDealsTo('group'); // 1.11.4: החלק הזה בודק את התנהגות הקבוצה הוותיקה
     try {
       let r = await post(base, '/cashback/register', { name: 'בודק', phone: '0501234567' });
       check('נרשם CB-1001', r.json.user.code === 'CB-1001', JSON.stringify(r.json));
@@ -305,6 +308,7 @@ function orderListResponse(orders) {
       return orderListResponse([]);
     });
     const base = await listen(mod);
+    mod.tgAutoDealSetDealsTo('group'); // 1.11.4: החלק הזה בודק את התנהגות הקבוצה הוותיקה
     try {
       // כרטיס בדף ההגדרות + מצב התחלתי
       const page = await getText(base, '/cashback/setup');
@@ -475,6 +479,7 @@ function orderListResponse(orders) {
       return orderListResponse([]);
     });
     const base = await listen(mod);
+    mod.tgAutoDealSetDealsTo('group'); // 1.11.4: החלק הזה בודק את התנהגות הקבוצה הוותיקה
     try {
       // 1) מוצר עם תמונה → sendPhoto עם הכיתוב והכפתור
       hotProducts = [
@@ -540,6 +545,7 @@ function orderListResponse(orders) {
       return orderListResponse([]);
     });
     const base = await listen(mod);
+    mod.tgAutoDealSetDealsTo('group'); // 1.11.4: החלק הזה בודק את התנהגות הקבוצה הוותיקה
     try {
       // 1) קישור בלבד מהבעלים → שאילתת העשרה לפי מזהה + פרסום עם תמונה וכותרת/מחיר מה־API
       calls.length = 0; idQueries.length = 0;
@@ -615,6 +621,7 @@ function orderListResponse(orders) {
       return orderListResponse([]);
     });
     const base = await listen(mod);
+    mod.tgAutoDealSetDealsTo('group'); // 1.11.4: החלק הזה בודק את התנהגות הקבוצה הוותיקה
     try {
       // 1) התמונה רק תחת item_img → sendPhoto עם אותה כתובת
       hotProducts = [
@@ -674,6 +681,7 @@ function orderListResponse(orders) {
       return orderListResponse([]);
     });
     const base = await listen(mod);
+    mod.tgAutoDealSetDealsTo('group'); // 1.11.4: החלק הזה בודק את התנהגות הקבוצה הוותיקה
     try {
       calls.length = 0;
       await webhook(base, { update_id: 1, message: { message_id: 1, date: 1, chat: { id: 555, type: 'private' }, from: { id: 555 }, text: 'https://www.aliexpress.com/item/100500555.html' } });
@@ -731,6 +739,7 @@ function orderListResponse(orders) {
       return orderListResponse([]);
     });
     const base = await listen(mod);
+    mod.tgAutoDealSetDealsTo('group'); // 1.11.4: החלק הזה בודק את התנהגות הקבוצה הוותיקה
     try {
       // A) שליחה לפי כתובת נכשלת → הורדה + העלאה כקובץ, עם אבחון מלא
       hotProducts = [
@@ -834,6 +843,7 @@ function orderListResponse(orders) {
       return orderListResponse([]);
     });
     const base = await listen(mod);
+    mod.tgAutoDealSetDealsTo('group'); // 1.11.4: החלק הזה בודק את התנהגות הקבוצה הוותיקה
     try {
       await webhook(base, { update_id: 1, message: { message_id: 1, date: 1, chat: { id: 555, type: 'private' }, from: { id: 555 }, text: 'https://www.aliexpress.com/item/100500777.html' } });
       const up = calls.filter(c => c.method === 'sendPhoto' && c.payload.photo_upload && String(c.payload.chat_id) === '-100222333');
@@ -896,6 +906,7 @@ function orderListResponse(orders) {
       return orderListResponse([]);
     });
     const base = await listen(mod);
+    mod.tgAutoDealSetDealsTo('group'); // 1.11.4: החלק הזה בודק את התנהגות הקבוצה הוותיקה
     try {
       let r = await mod.tgAutoDealTick();
       check('חלק ט: 21:30 עם ברירת מחדל 9–21 — שעות שקטות', !!r && r.skipped === 'quiet_hours' && sendsTo(calls, '-100222333').length === 0, JSON.stringify(r));
@@ -954,6 +965,7 @@ function orderListResponse(orders) {
       return orderListResponse([]);
     });
     const base = await listen(mod);
+    mod.tgAutoDealSetDealsTo('group'); // 1.11.4: החלק הזה בודק את התנהגות הקבוצה הוותיקה
     try {
       // יחידה: גוף הבקשה ל־Gemini — הנחיית תרגום עם הכותרת
       const body = mod.tgTitleTranslationBody('Wireless Bluetooth Earbuds Pro');
@@ -1092,6 +1104,7 @@ function orderListResponse(orders) {
       return orderListResponse([]);
     });
     const base = await listen(mod);
+    mod.tgAutoDealSetDealsTo('group'); // 1.11.4: החלק הזה בודק את התנהגות הקבוצה הוותיקה
     try {
       let r = await post(base, '/cashback/register', { name: 'משתמש ראשון', phone: '0501111111' });
       const code1 = r.json.user.code;
@@ -1309,6 +1322,7 @@ function orderListResponse(orders) {
     let clockTs = Date.UTC(2027, 0, 1, 10, 0, 0);
     mod.__setAutoDealNow(() => clockTs);
     const base = await listen(mod);
+    mod.tgAutoDealSetDealsTo('group'); // 1.11.4: החלק הזה בודק את התנהגות הקבוצה הוותיקה
     try {
       // ברירת מחדל: עצירת השבת פעילה
       check('חלק יג: ברירת מחדל — shabbatPause=true', mod.tgAutoDealState().shabbatPause === true);
@@ -1469,6 +1483,242 @@ function orderListResponse(orders) {
       const plainErr = new Error('tg_api_error: Forbidden: bot was blocked by the user');
       plainErr.code = 'tg_api_error';
       check('חלק יד: tgErrorDescription — פירוק מההודעה כשאין שדה', mod.tgErrorDescription(plainErr) === 'Forbidden: bot was blocked by the user', mod.tgErrorDescription(plainErr));
+    } finally { await close(mod); }
+  }
+
+  // ---------- חלק טו: מנויי מבצעים בבוט + יעד מבצעים (1.11.4) ----------
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-p-'));
+    const mod = freshServer(dir, { token: true, groupId: '-100111222', ownerId: '555', aeKeys: true });
+    const calls = [];
+    mod.__setTgTransport(async (method, payload) => {
+      // מנוי 777 חסם את הבוט — כל שליחה אליו נכשלת ב־Forbidden
+      if (String(payload.chat_id) === '777' && (method === 'sendMessage' || method === 'sendPhoto')) {
+        const e = new Error('tg_api_error: Forbidden: bot was blocked by the user');
+        e.code = 'tg_api_error';
+        e.tgDescription = 'Forbidden: bot was blocked by the user';
+        throw e;
+      }
+      calls.push({ method, payload });
+      return { message_id: 42 };
+    });
+    mod.__setSubscriberGapMs(0);
+    const PRODUCTS = [111, 222, 333, 444, 555].map(n => ({
+      product_id: 100500000 + n,
+      product_title: 'מוצר בדיקה ' + n,
+      product_detail_url: 'https://www.aliexpress.com/item/' + (100500000 + n) + '.html',
+      target_sale_price: '10.00', target_sale_price_currency: 'USD'
+    }));
+    mod.__setAeTransport(async (url, bodyStr) => {
+      const params = Object.fromEntries(new URLSearchParams(bodyStr));
+      if (params.method === 'aliexpress.affiliate.product.query') {
+        const list = params.product_ids
+          ? [{ product_id: Number(params.product_ids), product_title: 'מוצר ידני מועשר', product_detail_url: 'https://www.aliexpress.com/item/' + params.product_ids + '.html', target_sale_price: '7.50', target_sale_price_currency: 'USD' }]
+          : PRODUCTS;
+        return JSON.stringify({ aliexpress_affiliate_product_query_response: { resp_result: { resp_code: 200, resp_msg: 'success', result: { current_page_no: 1, current_record_count: list.length, total_record_count: list.length, products: { product: list } } } } });
+      }
+      if (params.method === 'aliexpress.affiliate.link.generate') {
+        const src = String(params.urls || '');
+        const id = (src.match(/(\d{6,})/) || [])[1] || 'x';
+        return JSON.stringify({ aliexpress_affiliate_link_generate_response: { resp_result: { resp_code: 200, result: { promotion_links: { promotion_link: [{ promotion_link: 'https://s.click.aliexpress.com/e/_deal' + id, source_value: src }] } } } } });
+      }
+      return orderListResponse([]);
+    });
+    // שעון מוזרק: רביעי 30.12.2026, 12:00 שעון ישראל — בתוך שעות הפעילות, לא שבת
+    mod.__setAutoDealNow(() => Date.UTC(2026, 11, 30, 10, 0, 0));
+    const base = await listen(mod);
+    try {
+      const msg = (uid, text, id) => ({ update_id: id, message: { message_id: id, date: id, chat: { id: uid, type: 'private' }, from: { id: uid }, text } });
+      let r = await post(base, '/cashback/register', { name: 'מנוי מחובר', phone: '0507777777' });
+      const code1 = r.json.user.code;
+      check('חלק טו: נרשם משתמש לחיבור', code1 === 'CB-1001', code1);
+
+      // ברירת מחדל: היעד הוא הקבוצה (התנהגות ותיקה, לפי הבהרת הבעלים —
+      // הקניות צריכות לבוא ממבצעי הקבוצה), ואין מנויים עדיין
+      check('חלק טו: ברירת מחדל dealsTo=group', mod.tgDealsTo() === 'group' && mod.tgAutoDealState().dealsTo === 'group');
+      r = await get(base, '/cashback/telegram-status?admin=test-admin');
+      check('חלק טו: telegram-status — dealsTo=group, subscribers=0', r.json.dealsTo === 'group' && r.json.subscribers === 0 && !!r.json.autoDeals && r.json.autoDeals.dealsTo === 'group' && r.json.autoDeals.subscribers === 0, JSON.stringify({ d: r.json.dealsTo, s: r.json.subscribers }));
+
+      // ביעד מנויים אבל בלי מנויים — סיבוב אוטומטי מדולג עם
+      // no_subscribers, שום שליחה (מכאן והלאה החלק עובד ביעד מנויים)
+      mod.tgAutoDealSetDealsTo('subscribers');
+      calls.length = 0;
+      const rNone = await mod.tgPostOneAutoDeal({ manual: false });
+      check('חלק טו: אין מנויים — skipped=no_subscribers ושום שליחה', !!rNone && rNone.skipped === 'no_subscribers' && calls.length === 0, JSON.stringify(rNone) + ' / ' + JSON.stringify(calls));
+
+      // הודעה פרטית ראשונה רגילה (לא פקודה) — רושמת כמנוי
+      await webhook(base, msg(888, 'שלום', 1));
+      check('חלק טו: הודעה ראשונה — נרשם כמנוי', mod.tgIsSubscriber('888') === true && mod.tgSubscriberCount() === 1);
+      const stateFile = path.join(dir, 'cashback', 'telegram.json');
+      check('חלק טו: המנוי נשמר ב־telegram.json על הדיסק', fs.existsSync(stateFile) && JSON.parse(fs.readFileSync(stateFile, 'utf8')).subscribers['888'] != null);
+
+      // /start — גם מנוי, והטקסט אומר שהמבצעים מגיעים לבוט וש־/stop עוצר
+      calls.length = 0;
+      await webhook(base, msg(999, '/start', 2));
+      const st999 = sendsTo(calls, '999');
+      check('חלק טו: /start — נרשם כמנוי שני', mod.tgIsSubscriber('999') === true && mod.tgSubscriberCount() === 2);
+      check('חלק טו: /start — הטקסט מזכיר מבצעים לבוט ו־/stop', st999.length === 1 && st999[0].payload.text.includes('לבוט') && st999[0].payload.text.includes('אוטומטית') && st999[0].payload.text.includes('/stop'), st999.length ? st999[0].payload.text : JSON.stringify(calls));
+
+      // חיבור חשבון של 888 ל־CB-1001 (להתאמה אישית של הקישורים)
+      await webhook(base, msg(888, 'CB-1001', 3));
+      check('חלק טו: 888 חובר ל־CB-1001', mod.tgLinkedCode('888') === 'CB-1001');
+
+      // סיבוב אוטומטי ביעד מנויים (הוגדר במפורש למעלה): המבצע הולך למנויים בפרטי, לא לקבוצה
+      calls.length = 0;
+      const rTick = await mod.tgAutoDealTick();
+      const d888 = sendsTo(calls, '888');
+      const d999 = sendsTo(calls, '999');
+      check('חלק טו: טיק — posted=1', !!rTick && rTick.posted === 1, JSON.stringify(rTick));
+      check('חלק טו: טיק — שום דבר לא נשלח לקבוצה', sendsTo(calls, '-100111222').length === 0 && photosTo(calls, '-100111222').length === 0, JSON.stringify(calls.map(c => c.method + ':' + c.payload.chat_id)));
+      check('חלק טו: טיק — שני המנויים קיבלו את המבצע בפרטי', d888.length === 1 && d999.length === 1, JSON.stringify(calls.map(c => c.method + ':' + c.payload.chat_id)));
+      if (d888.length) {
+        const btn = d888[0].payload.reply_markup && d888[0].payload.reply_markup.inline_keyboard[0][0];
+        check('חלק טו: מנוי מחובר — הקישור האישי עם af=CB-1001', !!btn && btn.url.includes('af=CB-1001') && d888[0].payload.text.includes('af=CB-1001'), JSON.stringify(d888[0].payload));
+      }
+      if (d999.length) {
+        const btn = d999[0].payload.reply_markup && d999[0].payload.reply_markup.inline_keyboard[0][0];
+        check('חלק טו: מנוי לא מחובר — קישור הבעלים הרגיל, בלי af', !!btn && !btn.url.includes('af=') && !d999[0].payload.text.includes('af='), JSON.stringify(d999[0].payload));
+      }
+      r = await get(base, '/cashback/telegram-status?admin=test-admin');
+      check('חלק טו: המכסה סופרת סיבובים לא נמענים (postedToday=1, subscribers=2)', !!r.json.autoDeals && r.json.autoDeals.postedToday === 1 && r.json.subscribers === 2, JSON.stringify(r.json.autoDeals));
+
+      // /stop — 999 מפסיק לקבל; הסיבוב הבא מגיע רק ל־888
+      calls.length = 0;
+      await webhook(base, msg(999, '/stop', 4));
+      check('חלק טו: /stop — אישור הפסקה והמנוי הוסר', sendsTo(calls, '999').some(c => c.payload.text.includes('הפסקת לקבל')) && mod.tgIsSubscriber('999') === false && mod.tgSubscriberCount() === 1, JSON.stringify(calls));
+      calls.length = 0;
+      const r2 = await mod.tgPostOneAutoDeal({ manual: true });
+      check('חלק טו: סיבוב אחרי /stop — רק 888 קיבל', !!r2 && r2.posted === 1 && sendsTo(calls, '888').length === 1 && sendsTo(calls, '999').length === 0, JSON.stringify(r2) + ' / ' + JSON.stringify(calls.map(c => c.method + ':' + c.payload.chat_id)));
+
+      // מנוי שחסם את הבוט — מוסר אוטומטית, והסיבוב לא נעצר
+      await webhook(base, msg(777, '/start', 5));
+      check('חלק טו: 777 נרשם כמנוי (למרות שתשובת ה־/start נכשלת)', mod.tgIsSubscriber('777') === true && mod.tgSubscriberCount() === 2);
+      check('חלק טו: tgIsBlockedError — מזהה חסימה ולא מזהה שגיאה רגילה', mod.tgIsBlockedError(Object.assign(new Error('tg_api_error: Forbidden: bot was blocked by the user'), { tgDescription: 'Forbidden: bot was blocked by the user' })) === true && mod.tgIsBlockedError(new Error('tg_api_error: Bad Request: chat not found')) === true && mod.tgIsBlockedError(new Error('some network error')) === false);
+      calls.length = 0;
+      const r3 = await mod.tgPostOneAutoDeal({ manual: true });
+      check('חלק טו: סיבוב עם מנוי חוסם — פורסם, החוסם הוסר, 888 קיבל', !!r3 && r3.posted === 1 && !!r3.publish && r3.publish.subscriberRemoved === 1 && r3.publish.subscriberSent === 1 && mod.tgIsSubscriber('777') === false && sendsTo(calls, '888').length === 1, JSON.stringify(r3) + ' / subs=' + JSON.stringify(mod.tgSubscriberIds()));
+
+      // יעד 'group' — חזרה להתנהגות הוותיקה: רק הקבוצה מקבלת
+      check('חלק טו: setter — ערך לא חוקי נדחה ולא משנה כלום', mod.tgAutoDealSetDealsTo('bogus') === null && mod.tgDealsTo() === 'subscribers');
+      mod.tgAutoDealSetDealsTo('group');
+      calls.length = 0;
+      const r4 = await mod.tgPostOneAutoDeal({ manual: true });
+      check('חלק טו: יעד group — רק הקבוצה קיבלה', !!r4 && r4.posted === 1 && sendsTo(calls, '-100111222').length === 1 && sendsTo(calls, '888').length === 0, JSON.stringify(r4) + ' / ' + JSON.stringify(calls.map(c => c.method + ':' + c.payload.chat_id)));
+
+      // יעד 'both' — הקבוצה והמנויים
+      mod.tgAutoDealSetDealsTo('both');
+      calls.length = 0;
+      const r5 = await mod.tgPostOneAutoDeal({ manual: true });
+      check('חלק טו: יעד both — קבוצה ומנוי קיבלו', !!r5 && r5.posted === 1 && sendsTo(calls, '-100111222').length === 1 && sendsTo(calls, '888').length === 1, JSON.stringify(r5) + ' / ' + JSON.stringify(calls.map(c => c.method + ':' + c.payload.chat_id)));
+
+      // דף ההגדרות: טופס היעד + שמירה מהטופס + שגיאות
+      const page = await getText(base, '/cashback/setup');
+      check('חלק טו: דף setup — טופס יעד המבצעים ומונה מנויים', page.text.includes('/cashback/setup/autodeal-destination') && page.text.includes('name="dealsTo"') && page.text.includes('מנויי הבוט: 1'), page.text.slice(page.text.indexOf('מבצעים אוטומטיים'), page.text.indexOf('מבצעים אוטומטיים') + 900));
+      const destPage = await postForm(base, '/cashback/setup/autodeal-destination', { adminCode: 'test-admin', dealsTo: 'subscribers' });
+      check('חלק טו: טופס יעד — נשמר subscribers', destPage.status === 200 && destPage.text.includes('יעד המבצעים נשמר') && mod.tgDealsTo() === 'subscribers', destPage.text.slice(0, 200));
+      const badDest = await postForm(base, '/cashback/setup/autodeal-destination', { adminCode: 'test-admin', dealsTo: 'nowhere' });
+      check('חלק טו: טופס יעד — ערך לא חוקי נדחה', badDest.status === 200 && badDest.text.includes('יעד לא תקין') && mod.tgDealsTo() === 'subscribers', badDest.text.slice(0, 160));
+      const badAdminDest = await postForm(base, '/cashback/setup/autodeal-destination', { adminCode: 'wrong', dealsTo: 'group' });
+      check('חלק טו: טופס יעד — קוד שגוי → 403 והיעד לא השתנה', badAdminDest.status === 403 && mod.tgDealsTo() === 'subscribers');
+
+      // פרסום ידני של הבעלים מהבוט — הולך למנויים בפרטי, לא לקבוצה
+      calls.length = 0;
+      await webhook(base, msg(555, 'https://www.aliexpress.com/item/100500999.html', 6));
+      await tick();
+      const m888 = sendsTo(calls, '888');
+      const mOwner = sendsTo(calls, '555');
+      check('חלק טו: ידני מהבעלים — שום דבר לא פורסם בקבוצה', sendsTo(calls, '-100111222').length === 0 && photosTo(calls, '-100111222').length === 0, JSON.stringify(calls.map(c => c.method + ':' + c.payload.chat_id)));
+      check('חלק טו: ידני מהבעלים — המנוי המחובר קיבל עם af=CB-1001', m888.length === 1 && m888[0].payload.text.includes('af=CB-1001'), JSON.stringify(calls));
+      check('חלק טו: ידני מהבעלים — אישור שמזכיר את מנויי הבוט', mOwner.some(c => c.payload.text.includes('מנויי הבוט')), JSON.stringify(mOwner.map(c => c.payload.text)));
+
+      // /start מחדש אחרי /stop — המנוי חוזר
+      await webhook(base, msg(999, '/start', 7));
+      check('חלק טו: /start אחרי /stop — המנוי חזר', mod.tgIsSubscriber('999') === true);
+
+      // הטעינה מהדיסק: מודול טרי על אותו DATA_DIR רואה את המנויים
+      const mod2 = freshServer(dir, { token: true, groupId: '-100111222', ownerId: '555' });
+      check('חלק טו: מנויים שורדים טעינה מחדש מהדיסק', mod2.tgIsSubscriber('888') === true && mod2.tgIsSubscriber('999') === true && mod2.tgIsSubscriber('777') === false && mod2.tgSubscriberCount() === 3, JSON.stringify(mod2.tgSubscriberIds()));
+    } finally { await close(mod); mod.__setAutoDealNow(null); }
+  }
+
+  // ---------- חלק טז: התראת הצטרפות לקבוצה לבעלים (1.11.4) ----------
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-q-'));
+    const mod = freshServer(dir, { token: true, groupId: '-100111222', ownerId: '555' });
+    const calls = [];
+    mod.__setTgTransport(async (method, payload) => {
+      calls.push({ method, payload });
+      if (method === 'createChatInviteLink') {
+        return { invite_link: 'https://t.me/+Invite' + String(payload.name || '').replace(/[^A-Za-z0-9]/g, ''), name: payload.name, creator: { id: 424242, is_bot: true }, is_primary: false, creates_join_request: false };
+      }
+      return { message_id: 42 };
+    });
+    const base = await listen(mod);
+    try {
+      let r = await post(base, '/cashback/register', { name: 'מזמין להתראות', phone: '0508888888' });
+      const code1 = r.json.user.code;
+      check('חלק טז: נרשם משתמש', code1 === 'CB-1001', code1);
+      const msg = (uid, text, id) => ({ update_id: id, message: { message_id: id, date: id, chat: { id: uid, type: 'private' }, from: { id: uid }, text } });
+      const INV1 = { invite_link: 'https://t.me/+InviteCB1001', name: 'CB-1001' };
+      const cmJoin = (uid, firstName, invite, id, oldStatus, newStatus, isBot) => ({
+        update_id: id,
+        chat_member: {
+          chat: { id: -100111222, type: 'supergroup', title: 'קבוצת מבצעים' },
+          from: { id: uid, first_name: firstName },
+          date: 1700000000 + id,
+          old_chat_member: { user: { id: uid, first_name: firstName, ...(isBot ? { is_bot: true } : {}) }, status: oldStatus || 'left' },
+          new_chat_member: { user: { id: uid, first_name: firstName, ...(isBot ? { is_bot: true } : {}) }, status: newStatus || 'member' },
+          ...(invite ? { invite_link: invite } : {})
+        }
+      });
+      const joinNotes = () => sendsTo(calls, '555').filter(c => c.payload.text.includes('מצטרף חדש לקבוצת המבצעים'));
+
+      // הכנת קישור אישי ל־CB-1001 (888 מחובר)
+      await webhook(base, msg(888, 'CB-1001', 1));
+      await webhook(base, msg(888, '/invite', 2));
+      check('חלק טז: נוצר קישור אישי', !!(mod.cashbackStore.data.groupJoins && mod.cashbackStore.data.groupJoins.links['CB-1001']), JSON.stringify(mod.cashbackStore.data.groupJoins));
+
+      // הצטרפות דרך הקישור האישי — התראה לבעלים עם השם והקוד
+      calls.length = 0;
+      await webhook(base, cmJoin(999, 'מצטרף ראשון', INV1, 3));
+      await tick();
+      const n1 = joinNotes();
+      check('חלק טז: הצטרפות דרך קישור אישי — התראה אחת לבעלים', n1.length === 1, JSON.stringify(calls.map(c => c.method + ':' + c.payload.chat_id)));
+      if (n1.length) check('חלק טז: ההתראה — שם המצטרף + קוד המזמין + סך 1', n1[0].payload.text.includes('מצטרף ראשון') && n1[0].payload.text.includes('CB-1001') && n1[0].payload.text.includes('הצטרפו דרך CB-1001: 1'), n1[0].payload.text);
+
+      // הצטרפות ישירה (בלי קישור) — התראה עם "ישירות/קישור כללי"
+      calls.length = 0;
+      await webhook(base, cmJoin(1000, 'מצטרף ישיר', null, 4));
+      await tick();
+      const n2 = joinNotes();
+      check('חלק טז: הצטרפות ישירה — התראה לבעלים', n2.length === 1 && n2[0].payload.text.includes('מצטרף ישיר') && n2[0].payload.text.includes('ישירות') && n2[0].payload.text.includes('הקישור הכללי') && !n2[0].payload.text.includes('CB-1001'), JSON.stringify(calls));
+
+      // הצטרפות דרך קישור כללי של הקבוצה (לא אישי) — גם "ישירות/כללי"
+      calls.length = 0;
+      await webhook(base, cmJoin(1001, 'דרך הכללי', { invite_link: 'https://t.me/+GeneralGroupLink' }, 5));
+      await tick();
+      const n3 = joinNotes();
+      check('חלק טז: הצטרפות דרך הקישור הכללי — התראה בלי ייחוס', n3.length === 1 && n3[0].payload.text.includes('דרך הכללי') && n3[0].payload.text.includes('הקישור הכללי'), JSON.stringify(calls));
+
+      // לא־הצטרפויות — בלי התראה: יציאה, קידום למנהל, בוט שמצטרף
+      calls.length = 0;
+      await webhook(base, cmJoin(999, 'מצטרף ראשון', INV1, 6, 'member', 'left'));
+      await webhook(base, cmJoin(1002, 'מקודם', INV1, 7, 'member', 'administrator'));
+      await webhook(base, cmJoin(4242, 'בוט אחר', null, 8, 'left', 'member', true));
+      await tick();
+      check('חלק טז: יציאה/קידום/בוט — שום התראת הצטרפות', joinNotes().length === 0, JSON.stringify(calls));
+
+      // יחידה: tgJoinEvent
+      const links = mod.cashbackStore.data.groupJoins.links;
+      const evDirect = mod.tgJoinEvent({ chat: { type: 'supergroup' }, old_chat_member: { status: 'left' }, new_chat_member: { status: 'member', user: { id: 7, first_name: 'שם' } } }, links);
+      check('חלק טז: tgJoinEvent — ישיר: code ריק', !!evDirect && evDirect.code === '' && evDirect.userId === '7' && evDirect.firstName === 'שם', JSON.stringify(evDirect));
+      const evAttr = mod.tgJoinEvent({ chat: { type: 'supergroup' }, old_chat_member: { status: 'left' }, new_chat_member: { status: 'member', user: { id: 8 } }, invite_link: INV1 }, links);
+      check('חלק טז: tgJoinEvent — דרך קישור אישי: code=CB-1001', !!evAttr && evAttr.code === 'CB-1001', JSON.stringify(evAttr));
+      check('חלק טז: tgJoinEvent — קידום/יציאה/בוט → null', mod.tgJoinEvent({ chat: { type: 'supergroup' }, old_chat_member: { status: 'member' }, new_chat_member: { status: 'administrator', user: { id: 9 } } }, links) === null
+        && mod.tgJoinEvent({ chat: { type: 'supergroup' }, old_chat_member: { status: 'member' }, new_chat_member: { status: 'left', user: { id: 9 } } }, links) === null
+        && mod.tgJoinEvent({ chat: { type: 'supergroup' }, old_chat_member: { status: 'left' }, new_chat_member: { status: 'member', user: { id: 9, is_bot: true } } }, links) === null);
+      check('חלק טז: tgJoinNotifyText — מיוחס וישיר', mod.tgJoinNotifyText({ firstName: 'דנה', code: 'CB-1001' }).includes('דנה') && mod.tgJoinNotifyText({ firstName: 'דנה', code: 'CB-1001' }).includes('קישור ההזמנה האישי של: CB-1001')
+        && mod.tgJoinNotifyText({ firstName: 'דנה', code: '' }).includes('הקישור הכללי'), mod.tgJoinNotifyText({ firstName: 'דנה', code: '' }));
     } finally { await close(mod); }
   }
 

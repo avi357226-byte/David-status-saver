@@ -7,7 +7,7 @@
 // השומר תחת /guard/* (התראות חירום קהילתיות לאפליקציית "השומר"),
 // והקאשבק תחת /cashback/* (אפליקציית "קאשבק של דוד" — AliExpress בלבד בגרסה ראשונה),
 // ובוט טלגרם לקאשבק תחת /telegram/webhook (חדש ב־1.9.4; מבצעים אוטומטיים
-// מה־API לקבוצה — חדש ב־1.9.8) — בדיוק כמו בשרתים המקוריים, בלי לשנות את האפליקציות הקיימות.
+// מה־API — חדש ב־1.9.8; מנויי מבצעים בבוט + יעד מבצעים ניתן לשינוי — חדש ב־1.11.4) — בדיוק כמו בשרתים המקוריים, בלי לשנות את האפליקציות הקיימות.
 // אחסון נפרד לכל אפליקציה בתוך DATA_DIR: status/ (data.json + images + videos), barber/ (data.json), family/ (data.json), links/ (data.json), attendance/ (data.json), agent/ (data.json), shawarma/ (data.json), recipes/ (data.json — ספירת מכסת AI יומית בלבד), gabai/ (data.json), guard/ (data.json), cashback/ (data.json).
 'use strict';
 const http = require('http');
@@ -3707,7 +3707,12 @@ function cbAeStatusJson() {
 // בצ'אט הפרטי — ראו tgLinks/tgHandleUpdate למטה. (ד) חדש ב־1.11.0:
 // מעקב הזמנות לקבוצה — /invite נותן למחובר קישור הזמנה אישי לקבוצה,
 // ועדכוני chat_member מזכים אותו על כל מצטרף דרך הקישור — ראו את
-// בלוק tgGroupJoins למטה.
+// בלוק tgGroupJoins למטה. (ה) חדש ב־1.11.4: מנויי מבצעים — כל מי
+// שפותח שיחה עם הבוט נרשם כמנוי, ויעד המבצעים (מנויים בפרטי /
+// הקבוצה / שניהם) ניתן לשינוי בדף ההגדרות; ברירת המחדל נשארה
+// הקבוצה, כי הבעלים הבהיר שהקניות צריכות לבוא ממבצעי הקבוצה —
+// וגם התראת הצטרפות פרטית לבעלים על כל מצטרף חדש לקבוצה. ראו את
+// בלוקי tgSubscribe, tgPublishDeal ו־tgJoinEvent למטה.
 // הטוקן מגיע רק ממשתנה הסביבה TELEGRAM_BOT_TOKEN — אף פעם לא בקוד, לא
 // בדיסק ולא בשום תשובה. מזהי קבוצה/בעלים: TELEGRAM_GROUP_ID /
 // TELEGRAM_OWNER_ID במשתני סביבה; אם ריקים — משתמשים במזהים שנלכדו מה־
@@ -3722,13 +3727,15 @@ const TG_STATE_FILE = path.join(DATA_DIR, 'cashback', 'telegram.json');
 let tgStateCache = null;
 function tgState() {
   if (tgStateCache) return tgStateCache;
-  tgStateCache = { groupId: '', ownerId: '' };
+  tgStateCache = { groupId: '', ownerId: '', subscribers: {} };
   try {
     if (fs.existsSync(TG_STATE_FILE)) {
       const j = JSON.parse(fs.readFileSync(TG_STATE_FILE, 'utf8'));
       if (j && typeof j === 'object') {
         if (j.groupId != null) tgStateCache.groupId = String(j.groupId);
         if (j.ownerId != null) tgStateCache.ownerId = String(j.ownerId);
+        // מנויי מבצעים בבוט (1.11.4): { chatId: { since } } — נטענים כמו שהם.
+        if (j.subscribers && typeof j.subscribers === 'object' && !Array.isArray(j.subscribers)) tgStateCache.subscribers = j.subscribers;
       }
     }
   } catch (e) { /* קובץ פגום — מתחילים נקי */ }
@@ -3747,6 +3754,50 @@ function tgGroupId() { return TELEGRAM_GROUP_ID || tgState().groupId || ''; }
 function tgGroupIdSource() { return TELEGRAM_GROUP_ID ? 'env' : (tgState().groupId ? 'stored' : null); }
 function tgOwnerId() { return TELEGRAM_OWNER_ID || tgState().ownerId || ''; }
 function tgOwnerIdSource() { return TELEGRAM_OWNER_ID ? 'env' : (tgState().ownerId ? 'stored' : null); }
+// ---------- מנויי מבצעים בבוט (חדש ב־1.11.4) ----------
+// היכולת שהבעלים ביקש: אנשים מתחברים לבוט ויכולים לקבל את מבצעי
+// AliExpress אוטומטית בצ'אט הפרטי עם הבוט. (הבהרת הבעלים: ברירת
+// המחדל של היעד נשארת הקבוצה — הקניות צריכות לבוא ממבצעי הקבוצה,
+// שם הקישורים נושאים רק את מזהה השותפים שלו; היעד למנויים זמין
+// מדף ההגדרות כשבוחרים בו.) כל מי שפותח צ'אט
+// פרטי עם הבוט ושולח הודעה כלשהי (ובראש ובראשונה /start) נרשם
+// כמנוי: { chatId: { since } } בתוך אותו קובץ מצב של הטלגרם
+// (cashback/telegram.json, תחת DATA_DIR). /stop מבטל את המנוי,
+// /start מחדש אותו. כשהיעד כולל מנויים, כל מבצע נשלח לכל מנוי
+// בנפרד — למחובר עם הקישור האישי שלו (af=הקוד שלו), ולאחרים עם
+// קישור השותפים הרגיל של הבעלים. מנוי שחסם את הבוט (403 מבלגרם)
+// מוסר מהרשימה אוטומטית בשליחה הראשונה שנכשלת בגללו.
+function tgSubscribersMap() {
+  const st = tgState();
+  if (!st.subscribers || typeof st.subscribers !== 'object' || Array.isArray(st.subscribers)) st.subscribers = {};
+  return st.subscribers;
+}
+// רושם צ'אט כמנוי (אם עוד לא רשום) ושומר. מחזיר true אם נוסף עכשיו.
+function tgSubscribe(chatId) {
+  if (chatId == null || chatId === '') return false;
+  const subs = tgSubscribersMap();
+  const key = String(chatId);
+  if (Object.prototype.hasOwnProperty.call(subs, key)) return false;
+  subs[key] = { since: Date.now() };
+  tgSaveState();
+  return true;
+}
+// מסיר מנוי ושומר. מחזיר true אם היה מנוי.
+function tgUnsubscribe(chatId) {
+  if (chatId == null || chatId === '') return false;
+  const subs = tgSubscribersMap();
+  const key = String(chatId);
+  if (!Object.prototype.hasOwnProperty.call(subs, key)) return false;
+  delete subs[key];
+  tgSaveState();
+  return true;
+}
+function tgIsSubscriber(chatId) {
+  if (chatId == null || chatId === '') return false;
+  return Object.prototype.hasOwnProperty.call(tgSubscribersMap(), String(chatId));
+}
+function tgSubscriberIds() { return Object.keys(tgSubscribersMap()); }
+function tgSubscriberCount() { return tgSubscriberIds().length; }
 // ---------- חיבור חשבון קאשבק לבוט (חדש ב־1.10.7) ----------
 // מיפוי מזהה־טלגרם → קוד משתמש קאשבק, נשמר ב־cashbackStore.data תחת
 // telegramLinks. החיבור נעשה כשהמשתמש שולח לבוט בצ'אט פרטי את הקוד
@@ -3837,11 +3888,13 @@ function tgMatchInviteCode(inv, links) {
   }
   return '';
 }
-// האם עדכון chat_member הוא הצטרפות חדשה לקבוצה דרך קישור אישי מוכר,
-// ואם כן — מחזיר { code, userId, firstName }; אחרת null. מעבר שהוא
-// יציאה, קידום למנהל, הצטרפות בלי קישור/עם קישור לא מוכר, או בוט —
-// לא נספרים. טהור (בלי I/O) כדי שיהיה אפשר לבדוק אותו ישירות.
-function tgJoinAttribution(cm, links) {
+// האם עדכון chat_member הוא הצטרפות חדשה של אדם לקבוצה (מעבר
+// מלא־בפנים לבפנים)? אם כן — מחזיר { userId, firstName, code },
+// כש־code הוא קוד המזמין אם ההצטרפות באה דרך קישור אישי מוכר, או
+// '' אם הצטרף ישירות/דרך הקישור הכללי. מעבר שהוא יציאה, קידום
+// למנהל, או בוט — לא אירוע הצטרפות. טהור (בלי I/O). משמש גם את
+// הייחוס (tgJoinAttribution) וגם את התראת ההצטרפות לבעלים (1.11.4).
+function tgJoinEvent(cm, links) {
   if (!cm || typeof cm !== 'object') return null;
   const chat = cm.chat || {};
   if (chat.type !== 'group' && chat.type !== 'supergroup') return null;
@@ -3853,9 +3906,30 @@ function tgJoinAttribution(cm, links) {
   if (wasIn || !isIn) return null;
   const user = newMember.user || {};
   if (user.id == null || user.is_bot) return null;
-  const code = tgMatchInviteCode(cm.invite_link, links);
-  if (!code) return null;
-  return { code, userId: String(user.id), firstName: String(user.first_name || '') };
+  return { userId: String(user.id), firstName: String(user.first_name || ''), code: tgMatchInviteCode(cm.invite_link, links) };
+}
+// האם עדכון chat_member הוא הצטרפות חדשה לקבוצה דרך קישור אישי מוכר,
+// ואם כן — מחזיר { code, userId, firstName }; אחרת null. מעבר שהוא
+// יציאה, קידום למנהל, הצטרפות בלי קישור/עם קישור לא מוכר, או בוט —
+// לא נספרים. טהור (בלי I/O) כדי שיהיה אפשר לבדוק אותו ישירות.
+function tgJoinAttribution(cm, links) {
+  const ev = tgJoinEvent(cm, links);
+  if (!ev || !ev.code) return null;
+  return { code: ev.code, userId: ev.userId, firstName: ev.firstName };
+}
+// טקסט התראת ההצטרפות לבעלים (1.11.4): שם המצטרף + דרך מי הצטרף —
+// קוד המזמין (עם סך ההצטרפויות דרכו, אחרי הרישום) או הצטרפות
+// ישירה/דרך הקישור הכללי כשאין ייחוס אישי.
+function tgJoinNotifyText(ev) {
+  const name = ev.firstName ? tgEsc(ev.firstName) : '(בלי שם)';
+  let text = '👥 מצטרף חדש לקבוצת המבצעים!\nשם: ' + name;
+  if (ev.code) {
+    text += '\nהצטרף דרך קישור ההזמנה האישי של: ' + tgEsc(ev.code);
+    text += '\nסך הכול הצטרפו דרך ' + tgEsc(ev.code) + ': ' + tgGroupJoinCount(ev.code);
+  } else {
+    text += '\nהצטרף ישירות או דרך הקישור הכללי של הקבוצה — לא דרך קישור אישי של מישהו.';
+  }
+  return text;
 }
 // רושם הצטרפות מהעדכון (עם מניעת כפילות לפי מזהה טלגרם לכל מזמין)
 // ושומר. מחזיר את הרשומה שנוצרה, או null אם לא נזקף כלום.
@@ -3873,6 +3947,15 @@ function tgHandleChatMember(cm) {
   if (!cm || !cm.chat) return;
   if (cm.chat.type === 'group' || cm.chat.type === 'supergroup') tgObserveGroup(cm.chat.id);
   tgRecordGroupJoin(cm);
+  // התראת הצטרפות לבעלים (1.11.4): על כל הצטרפות חדשה של אדם
+  // לקבוצה — הודעה פרטית לבעלים עם שם המצטרף ודרך מי הצטרף (קוד
+  // המזמין, או הצטרפות ישירה/קישור כללי). נשלחת לאותו יעד פרטי של
+  // שאר ההתראות לבעלים (tgNotifyOwner — המזהה מהסביבה או זה שנלכד
+  // מה־/start הראשון שלו); אם הבעלים עוד לא פתח שיחה עם הבוט,
+  // ההתראה פשוט לא תישלח עד שיעשה זאת. הרישום (מעל) רץ קודם, כדי
+  // שסך ההצטרפויות דרך המזמין בטקסט יהיה עדכני.
+  const ev = tgJoinEvent(cm, tgGroupJoins().links);
+  if (ev) tgNotifyOwnerAsync(tgJoinNotifyText(ev));
 }
 // ---------- תיקון /invite (חדש ב־1.11.2): מזהה קבוצה מספרי + אבחון ----------
 // בחי (1.11.1) יצירת הקישור נכשלה: TELEGRAM_GROUP_ID מוגדר כשם המשתמש
@@ -4303,6 +4386,103 @@ async function tgPostDeal(opts) {
     if (!personalChat) tgDealDiagRecord(diag);
   }
 }
+// ---------- פרסום מבצע לפי יעד המבצעים (חדש ב־1.11.4) ----------
+// tgPublishDeal הוא נתיב הפרסום של מבצעי הבעלים (ידניים) ושל המנוע
+// האוטומטי — במקום tgPostDeal הישיר שהלך תמיד לקבוצה. היעד נקרא
+// מההגדרות (autoDeals.dealsTo, ברירת מחדל 'group' כמו פעם):
+//   'group'       — בדיוק כמו פעם: פרסום אחד לקבוצה בקישור הבעלים.
+//   'subscribers' — שליחה פרטית לכל מנוי בנפרד: מנוי מחובר מקבל את
+//                   המבצע עם הקישור האישי שלו (af=הקוד שלו, דרך אותו
+//                   tgPostDeal עם chatId+sub של 1.10.7), ומנוי לא
+//                   מחובר — עם קישור השותפים הרגיל של הבעלים.
+//   'both'        — גם וגם.
+// כללים: השליחות למנויים מרוחקות זו מזו בהשהיה קטנה (בלי פרץ);
+// מנוי שחסם את הבוט (השליחה נכשלת ב־Forbidden/blocked) מוסר
+// מהרשימה אוטומטית; כשל אצל מנוי אחד אף פעם לא עוצר את הסיבוב.
+// מחזיר { link, dealsTo, groupPosted, groupError, subscriberTotal,
+// subscriberSent, subscriberFailed, subscriberRemoved } — link הוא
+// קישור השותפים הרגיל (של הבעלים), לתצוגה בהודעות אישור.
+// זורק רק במקרה אחד: היעד כלל את הקבוצה, פרסום הקבוצה נכשל, ואף
+// מנוי לא קיבל את המבצע — כדי שנתיבי הקוראים הוותיקים (שציפו
+// לזריקה מ־tgPostDeal) יתנהגו בדיוק כמו פעם.
+let tgSubscriberGapMs = 120; // לבדיקות בלבד — ההשהיה בין שליחות למנויים
+function tgSleep(ms) { return new Promise(r => setTimeout(r, Math.max(0, ms | 0))); }
+// האם כשל שליחה למנוי אומר שהצ'אט מת (חסם את הבוט / נמחק / לא קיים)?
+// אז מסירים אותו מהרשימה ולא מנסים שוב בסיבובים הבאים.
+function tgIsBlockedError(e) {
+  const desc = tgErrorDescription(e);
+  return /blocked|deactivated|chat not found|user not found/i.test(desc);
+}
+async function tgPublishDeal(opts) {
+  if (!tgTokenSet()) { const e = new Error('tg_not_configured'); e.code = 'tg_not_configured'; throw e; }
+  const dealsTo = tgDealsTo();
+  const wantGroup = dealsTo === 'group' || dealsTo === 'both';
+  const wantSubs = dealsTo === 'subscribers' || dealsTo === 'both';
+  const result = {
+    link: '', dealsTo,
+    groupPosted: false, groupError: null,
+    subscriberTotal: 0, subscriberSent: 0, subscriberFailed: 0, subscriberRemoved: 0
+  };
+  // 1) מנויים — כל אחד בנפרד, עם השהיה בין שליחות. כשל של אחד לא
+  // עוצר את השאר; חסימה מסירה מהרשימה.
+  if (wantSubs) {
+    const ids = tgSubscriberIds();
+    result.subscriberTotal = ids.length;
+    let first = true;
+    for (const chatId of ids) {
+      if (!first && tgSubscriberGapMs > 0) await tgSleep(tgSubscriberGapMs);
+      first = false;
+      try {
+        // בצ'אט פרטי מזהה הצ'אט הוא גם מזהה המשתמש — כך מוצאים חיבור.
+        // (הקישור האישי של המנוי לא נשמר ב־result.link — הוא לתצוגת
+        // הבעלים, ושם שייך הקישור הרגיל.)
+        const code = tgLinkedCode(chatId);
+        await tgPostDeal(Object.assign({}, opts, { chatId, sub: code || '' }));
+        result.subscriberSent++;
+      } catch (e) {
+        result.subscriberFailed++;
+        if (tgIsBlockedError(e)) {
+          if (tgUnsubscribe(chatId)) result.subscriberRemoved++;
+        }
+      }
+    }
+  }
+  // 2) קבוצה — כמו פעם, בקישור הבעלים בלבד.
+  if (wantGroup) {
+    try {
+      result.link = await tgPostDeal(opts);
+      result.groupPosted = true;
+    } catch (e) {
+      result.groupError = e;
+    }
+  }
+  // הקישור לתצוגה: אם פורסם בקבוצה — זה הקישור שלה; אם רק למנויים —
+  // הקישור הרגיל של הבעלים (מחושב בלי לשלוח כלום).
+  if (!result.link) {
+    try { result.link = await tgTrackedDealLink(String(opts.url || '').trim(), ''); } catch (e) { result.link = ''; }
+  }
+  if (wantGroup && result.groupError && result.subscriberSent === 0) throw result.groupError;
+  return result;
+}
+// כותרת תוצאת פרסום לפי היעד בפועל — לדפי התוצאה של ההגדרות.
+function tgPublishResultTitle(r) {
+  if (!r) return 'המבצע פורסם ✓';
+  if (r.dealsTo === 'subscribers') return 'המבצע נשלח למנויי הבוט ✓';
+  if (r.dealsTo === 'both') return 'המבצע פורסם בקבוצה ונשלח למנויי הבוט ✓';
+  return 'המבצע פורסם בקבוצה ✓';
+}
+// שורת פירוט תוצאת פרסום — לדפי התוצאה של ההגדרות.
+function tgPublishResultDetail(r) {
+  if (!r) return '';
+  const parts = [];
+  if (r.dealsTo === 'subscribers' || r.dealsTo === 'both') {
+    parts.push('קיבלו אותו ' + r.subscriberSent + ' מתוך ' + r.subscriberTotal + ' מנויי הבוט');
+    if (r.subscriberRemoved > 0) parts.push(r.subscriberRemoved + ' מנויים שחסמו את הבוט הוסרו מהרשימה');
+  }
+  if (r.dealsTo === 'group') parts.push('פורסם בקבוצת הטלגרם');
+  if (r.dealsTo === 'both' && !r.groupPosted) parts.push('הפרסום בקבוצה נכשל הפעם — המנויים קיבלו את המבצע');
+  return parts.join('. ') + (parts.length ? '.' : '');
+}
 // התראה פרטית לדוד בלבד. מחזיר true/false, אף פעם לא זורק.
 async function tgNotifyOwner(text) {
   try {
@@ -4324,7 +4504,10 @@ function tgStatusJson() {
     groupId: tgGroupId() || null,
     groupIdSource: tgGroupIdSource(),
     ownerIdSet: !!tgOwnerId(),
-    ownerIdSource: tgOwnerIdSource()
+    ownerIdSource: tgOwnerIdSource(),
+    // מנויי מבצעים + יעד המבצעים (1.11.4)
+    subscribers: tgSubscriberCount(),
+    dealsTo: tgDealsTo()
   };
 }
 function tgObserveGroup(chatId) {
@@ -4404,6 +4587,21 @@ async function tgHandleUpdate(upd) {
   const text = String(msg.text || '');
   const trimmed = text.trim();
   const TG_LINK_FIRST = 'כדי לקבל קאשבק, שלח לי קודם את הקוד האישי שלך מהאפליקציה (למשל CB-1001)';
+  // מנוי מבצעים (1.11.4): כל הודעה פרטית לבוט רושמת את הצ'אט כמנוי
+  // מבצעים — כך גם /start וגם הודעה ראשונה רגילה. /stop (מטופל ממש
+  // כאן למטה) מבטל את הרישום מיד אחר כך, כך שהתוצאה הסופית נכונה.
+  tgSubscribe(chat.id);
+  // /stop — ביטול מנוי המבצעים (1.11.4). לא נוגע בחיבור החשבון
+  // (telegramLinks) — רק במבצעים האוטומטיים שנשלחים לבוט.
+  if (/^\/stop\b/.test(trimmed)) {
+    const had = tgUnsubscribe(chat.id);
+    if (tgTokenSet()) {
+      await tgSend(chat.id, had
+        ? 'הפסקת לקבל את המבצעים כאן בבוט ✓\nכדי לחדש אותם — כתוב /start.'
+        : 'לא היית רשום לקבלת מבצעים כאן, אז אין מה לעצור.\nכדי להתחיל לקבל — כתוב /start.');
+    }
+    return;
+  }
   if (/^\/start\b/.test(text)) {
     // שומרים את מזהה הבעלים מה־/start הראשון (גיבוי כש־TELEGRAM_OWNER_ID ריק)
     if (fromId) {
@@ -4414,12 +4612,15 @@ async function tgHandleUpdate(upd) {
       if (tgOwnerId() && fromId === String(tgOwnerId())) {
         await tgSend(chat.id,
           'שלום! 👋 המזהה שלך בטלגרם הוא: <code>' + tgEsc(fromId) + '</code>\n\n' +
-          'כדי לפרסם מבצע בקבוצה: שלח לי כאן קישור למוצר ב־AliExpress, ואני אהפוך אותו לקישור שותפים ואפרסם בקבוצה.\n' +
-          'אפשר להוסיף שורות: שורה ראשונה = שם המבצע, שורה שנייה = מחיר.');
+          'כדי לפרסם מבצע: שלח לי כאן קישור למוצר ב־AliExpress, ואני אהפוך אותו לקישור שותפים ואפרסם לפי יעד המבצעים שמוגדר בדף ההגדרות (עכשיו: ' + tgDealsToLabel() + ').\n' +
+          'אפשר להוסיף שורות: שורה ראשונה = שם המבצע, שורה שנייה = מחיר.\n' +
+          'גם אתה רשום עכשיו כמנוי בבוט — אם היעד יכלול מנויים, תקבל את המבצעים גם כאן; לעצור את המנוי: /stop.');
       } else {
-        // /start של משתמש רגיל (1.10.7): הסבר קצר על חיבור החשבון
+        // /start של משתמש רגיל (1.10.7): הסבר קצר על חיבור החשבון.
+        // 1.11.4: נוסף — רישום כמנוי מבצעים בבוט ו־/stop לעצירה.
         await tgSend(chat.id,
           'שלום! 👋 כאן מקבלים קאשבק על קניות ב־AliExpress.\n\n' +
+          '📣 נרשמת כמנוי מבצעים של הבוט: מבצעי AliExpress יכולים להגיע אליך גם לכאן, לבוט, אוטומטית (לפי יעד המבצעים שהבעלים הגדיר). לא רוצה לקבל? כתוב /stop וזה ייפסק.\n\n' +
           '1️⃣ חבר את החשבון: שלח לי את הקוד האישי שלך מהאפליקציה (למשל CB-1001).\n' +
           '2️⃣ אחרי החיבור: שלח לי קישור של מוצר ואחזיר לך אותו עם הקאשבק האישי שלך, או כתוב /shop לקישור הקנייה האישי שלך.\n' +
           '3️⃣ כתוב /invite לקישור הזמנה אישי לקבוצת המבצעים — כל מי שמצטרף דרכו נספר על שמך.');
@@ -4464,8 +4665,16 @@ async function tgHandleUpdate(upd) {
       if (!dealPrice) dealPrice = info.priceText;
       dealImage = info.image || '';
     }
-    const link = await tgPostDeal({ url: productUrl, title: dealTitle, price: dealPrice, image: dealImage });
-    if (tgTokenSet()) await tgSend(chat.id, 'פורסם ✓\n' + tgEsc(link));
+    // 1.11.4: הפרסום עובר דרך tgPublishDeal — לפי יעד המבצעים
+    // (מנויי הבוט בפרטי / הקבוצה / שניהם), והאישור לבעלים משקף את היעד.
+    const pub = await tgPublishDeal({ url: productUrl, title: dealTitle, price: dealPrice, image: dealImage });
+    if (tgTokenSet()) {
+      let confirm;
+      if (pub.dealsTo === 'subscribers') confirm = 'נשלח ל־' + pub.subscriberSent + ' מנויי הבוט ✓';
+      else if (pub.dealsTo === 'both') confirm = 'פורסם בקבוצה ונשלח ל־' + pub.subscriberSent + ' מנויי הבוט ✓';
+      else confirm = 'פורסם ✓';
+      await tgSend(chat.id, confirm + '\n' + tgEsc(pub.link));
+    }
     return;
   }
   // /unlink — ביטול חיבור החשבון (1.10.7)
@@ -4544,7 +4753,7 @@ async function tgHandleUpdate(upd) {
   }
   // הודעה בלי קישור ובלי פקודה מוכרת
   if (isOwner) {
-    if (tgTokenSet()) await tgSend(chat.id, 'שלח לי קישור למוצר ב־AliExpress ואפרסם אותו בקבוצה. אפשר להוסיף שם מבצע ומחיר בשורות נפרדות.');
+    if (tgTokenSet()) await tgSend(chat.id, 'שלח לי קישור למוצר ב־AliExpress ואפרסם אותו לפי יעד המבצעים שמוגדר (עכשיו: ' + tgDealsToLabel() + '). אפשר להוסיף שם מבצע ומחיר בשורות נפרדות.');
     return;
   }
   if (tgTokenSet()) {
@@ -4566,7 +4775,7 @@ async function handleTelegramWebhook(req, res) {
   return sendJson(res, 200, { ok: true });
 }
 
-// ---------- מבצעים אוטומטיים לקבוצת הטלגרם (חדש ב־1.9.8) ----------
+// ---------- מבצעים אוטומטיים מהבוט (חדש ב־1.9.8; יעד ניתן לשינוי ב־1.11.4) ----------
 // עד 1.9.7 הבוט פרסם רק מבצעים שדוד שלח לו ידנית. דוד ביקש שהבוט ימשוך
 // בעצמו מוצרים חמים מ־AliExpress ויפרסם בקבוצה: המנוע שואל את
 // aliexpress.affiliate.product.query (מוצרים חמים, ממוינים לפי נפח
@@ -4592,6 +4801,7 @@ const TG_DEAL_TICK_MS = 60 * 60 * 1000;          // טיק כל שעה
 const TG_DEAL_FIRST_DELAY_MS = 3 * 60 * 1000;    // טיק ראשון ~3 דקות אחרי עליית השרת
 const TG_DEAL_REPOST_DAYS = 30;                  // אותו מוצר — לא שוב תוך 30 יום
 const TG_DEAL_DEFAULT_LIMIT = 4;                 // מכסה יומית ברירת מחדל
+const TG_DEALS_TO_VALUES = ['subscribers', 'group', 'both']; // יעדי מבצעים אפשריים (1.11.4)
 const TG_DEAL_HOUR_START = 9;                    // שעת התחלה ברירת מחדל (ישראל) — ניתנת לעריכה מדף ההגדרות (1.10.3)
 const TG_DEAL_HOUR_END = 21;                     // שעת סיום ברירת מחדל (לא כולל; 24 = חצות)
 let tgDealNowFn = () => Date.now();              // לבדיקות בלבד — שעון מוזרק
@@ -4605,6 +4815,11 @@ function tgAutoDealState() {
   if (typeof st.enabled !== 'boolean') st.enabled = true;
   // עצירת שבת אוטומטית (1.11.1): ברירת המחדל — פעילה.
   if (typeof st.shabbatPause !== 'boolean') st.shabbatPause = true;
+  // יעד המבצעים (1.11.4): 'group' = לקבוצה כמו פעם (ברירת המחדל —
+  // הבעלים הבהיר שהקניות צריכות לבוא ממבצעי הקבוצה, שם הקישורים
+  // נושאים רק את מזהה השותפים שלו), 'subscribers' = בפרטי למנויי
+  // הבוט, 'both' = שניהם.
+  if (!TG_DEALS_TO_VALUES.includes(st.dealsTo)) st.dealsTo = 'group';
   if (typeof st.dailyLimit !== 'number' || !(st.dailyLimit > 0)) st.dailyLimit = TG_DEAL_DEFAULT_LIMIT;
   // שעות פעילות ניתנות לעריכה מדף ההגדרות (1.10.3): התחלה 0–23,
   // סיום 1–24 (24 = חצות), וההתחלה חייבת להיות לפני הסיום.
@@ -4723,7 +4938,10 @@ async function tgPostOneAutoDeal(opts) {
   tgDealSyncDay(st);
   if (!manual && !st.enabled) return { posted: 0, skipped: 'disabled' };
   if (!tgTokenSet()) return { posted: 0, skipped: 'tg_not_configured' };
-  if (!tgGroupId()) return { posted: 0, skipped: 'tg_no_group' };
+  // מזהה קבוצה נדרש רק כשהיעד כולל את הקבוצה (1.11.4) — ביעד
+  // 'subscribers' המבצעים הולכים למנויי הבוט בפרטי ואין צורך בקבוצה.
+  const dealsTo = tgDealsTo();
+  if (dealsTo !== 'subscribers' && !tgGroupId()) return { posted: 0, skipped: 'tg_no_group' };
   if (!aeConfigured()) return { posted: 0, skipped: 'ae_not_configured' };
   if (!manual) {
     // עצירת שבת (1.11.1): הטיק והמפרסם חולקים את אותו isShabbatPause,
@@ -4746,12 +4964,23 @@ async function tgPostOneAutoDeal(opts) {
       return { posted: 0, skipped: 'no_new_products', poolSize: products.length };
     }
     let link;
+    let pub;
     try {
-      link = await tgPostDeal({ url: cand.url, title: cand.title, price: cand.priceText, image: cand.image, source: 'auto', productId: cand.id });
+      // 1.11.4: הפרסום עובר דרך tgPublishDeal — לפי יעד המבצעים
+      // (מנויי הבוט בפרטי / הקבוצה / שניהם). המכסה היומית סופרת
+      // סיבובי פרסום, לא נמענים.
+      pub = await tgPublishDeal({ url: cand.url, title: cand.title, price: cand.priceText, image: cand.image, source: 'auto', productId: cand.id });
     } catch (e) {
       // 429 של טלגרם: עוצרים כאן. המוצר לא מסומן כפורסם, והטיק הבא ינסה שוב.
       if (/429|too many requests/i.test(String((e && e.message) || ''))) return { posted: 0, error: 'tg_rate_limited', poolSize: products.length };
       throw e;
+    }
+    link = pub.link;
+    if (!pub.groupPosted && pub.subscriberSent === 0) {
+      // שום יעד לא קיבל את המבצע: אין מנויים עדיין (יעד מנויים) — לא
+      // מסמנים כפורסם ולא סופרים במכסה; ננסה שוב כשיירשם מנוי ראשון.
+      if (pub.subscriberTotal === 0 && dealsTo !== 'group') return { posted: 0, skipped: 'no_subscribers', poolSize: products.length };
+      return { posted: 0, error: 'tg_send_failed', poolSize: products.length };
     }
     st.posted.push({ id: cand.id, ts: tgDealNow() });
     st.posted = st.posted.filter(x => x && x.ts >= cutoff); // ניקוי היסטוריה ישנה מ־30 יום
@@ -4759,16 +4988,40 @@ async function tgPostOneAutoDeal(opts) {
     st.dayCount += 1;
     st.lastPost = { id: cand.id, ts: tgDealNow(), manual };
     try { cashbackStore.save(); } catch (_) {}
-    return { posted: 1, productId: cand.id, link, poolSize: products.length };
+    return { posted: 1, productId: cand.id, link, poolSize: products.length, publish: pub };
   } finally {
     tgDealRunning = false;
   }
 }
 const tgAutoDealSched = { started: false, timer: null, nextTickAt: 0 };
+// יעד המבצעים הנוכחי (1.11.4) — תמיד אחד מהערכים החוקיים.
+function tgDealsTo() {
+  const v = tgAutoDealState().dealsTo;
+  return TG_DEALS_TO_VALUES.includes(v) ? v : 'group';
+}
+// תווית עברית ליעד המבצעים — לדף ההגדרות ולהודעות אישור.
+function tgDealsToLabel(v) {
+  const t = TG_DEALS_TO_VALUES.includes(v) ? v : tgDealsTo();
+  if (t === 'group') return 'לקבוצה בלבד';
+  if (t === 'both') return 'למנויי הבוט ולקבוצה';
+  return 'למנויי הבוט בפרטי';
+}
+// שינוי יעד המבצעים מדף ההגדרות (1.11.4): ערך לא חוקי — מחזיר null
+// ושום דבר לא נשמר (דף ההגדרות מציג שגיאה).
+function tgAutoDealSetDealsTo(v) {
+  const val = String(v || '').trim();
+  if (!TG_DEALS_TO_VALUES.includes(val)) return null;
+  const st = tgAutoDealState();
+  st.dealsTo = val;
+  try { cashbackStore.save(); } catch (_) {}
+  return tgAutoDealStatusJson();
+}
 function tgAutoDealStatusJson() {
   const st = tgAutoDealState();
   return {
     enabled: st.enabled,
+    dealsTo: tgDealsTo(),
+    subscribers: tgSubscriberCount(),
     dailyLimit: st.dailyLimit,
     startHour: st.startHour,
     endHour: st.endHour,
@@ -4945,6 +5198,8 @@ function tgAutoDealSkipHe(r) {
   if (s === 'tg_no_group') return 'לא ידוע מזהה הקבוצה — הוסף את הבוט לקבוצה ושלח בה הודעה, או הגדר TELEGRAM_GROUP_ID ב־Render.';
   if (s === 'ae_not_configured') return 'ה־API של AliExpress לא מוגדר בשרת (חסרים AE_APP_KEY / AE_APP_SECRET), ואין מאיפה למשוך מוצרים.';
   if (s === 'no_new_products') return 'כל המוצרים החמים במאגר כבר פורסמו ב־30 הימים האחרונים. נסה שוב מאוחר יותר.';
+  if (s === 'no_subscribers') return 'אין עדיין מנויים בבוט — יעד המבצעים הוא מנויי הבוט, וצריך שמישהו יפתח שיחה עם הבוט וילחץ Start (או ישלח הודעה) קודם.';
+  if (r && r.error === 'tg_send_failed') return 'השליחה נכשלה אצל כל היעדים. נסה שוב מאוחר יותר.';
   if (s === 'already_running') return 'פרסום אחר רץ ממש עכשיו — נסה שוב בעוד רגע.';
   return 'המבצע לא פורסם.';
 }
@@ -5196,6 +5451,7 @@ ${(() => {
     : '<p class="small">המזהה שלך: עדיין לא ידוע — שלח לבוט /start בצ\'אט פרטי, או הגדר TELEGRAM_OWNER_ID ב־Render.</p>';
   return gLine + oLine;
 })()}
+<p class="small">יעד המבצעים עכשיו: <b>${cbEscapeHtml(tgDealsToLabel())}</b> · מנויי הבוט: <b>${cbEscapeHtml(tgSubscriberCount())}</b> (משנים את היעד בכרטיס "מבצעים אוטומטיים" למטה)</p>
 <form method="POST" action="/cashback/setup/tg-post">
 <label>קוד ניהול:
 <input type="password" name="adminCode" autocomplete="off">
@@ -5209,7 +5465,7 @@ ${(() => {
 <label>מחיר (לא חובה, למשל $12.99):
 <input type="text" name="price">
 </label>
-<button type="submit">פרסם מבצע בקבוצה</button>
+<button type="submit">פרסם מבצע</button>
 </form>
 <form method="POST" action="/cashback/setup/tg-test">
 <label>קוד ניהול:
@@ -5241,6 +5497,8 @@ ${(() => {
   const a = tgAutoDealStatusJson();
   const lines = [];
   lines.push('<p>הפרסום האוטומטי: ' + (a.enabled ? '<b>פעיל</b> ✓' : '<b>כבוי</b> ✗') + '</p>');
+  lines.push('<p class="small">יעד המבצעים: <b>' + cbEscapeHtml(tgDealsToLabel(a.dealsTo)) + '</b></p>');
+  lines.push('<p class="small">מנויי הבוט: ' + cbEscapeHtml(a.subscribers) + ' (כל מי שפתח שיחה עם הבוט מקבל את המבצעים בפרטי)</p>');
   lines.push('<p class="small">פורסמו היום: ' + cbEscapeHtml(a.postedToday) + ' מתוך ' + cbEscapeHtml(a.dailyLimit) + ' ביום</p>');
   lines.push('<p class="small">שעות פעילות: ' + cbEscapeHtml(tgHourLabel(a.startHour)) + '–' + cbEscapeHtml(tgHourLabel(a.endHour)) + ' (שעון ישראל)</p>');
   lines.push('<p class="small">גודל מאגר המוצרים החמים: ' + (a.poolSize ? cbEscapeHtml(a.poolSize) + ' מוצרים' : 'עדיין לא נמשך (יימשך בפרסום הראשון)') + '</p>');
@@ -5248,7 +5506,8 @@ ${(() => {
   lines.push('<p class="small">עצירת שבת: ' + (a.shabbatPause ? '<b>פעילה</b> ✓ — הפרסום האוטומטי עוצר שעתיים לפני הדלקת נרות וחוזר 45 דקות אחרי שקיעת מוצאי שבת' : '<b>כבויה</b> ✗ — הפרסום האוטומטי לא נעצר בשבת') + '</p>');
   if (a.shabbat && a.shabbat.active) lines.push('<p class="small">⏸️ עכשיו בתוך עצירת השבת — הפרסום האוטומטי יחודש במוצאי שבת.</p>');
   if (!a.tokenSet) lines.push('<p class="small">⚠️ הבוט לא מוגדר (חסר TELEGRAM_BOT_TOKEN) — הפרסום לא ירוץ.</p>');
-  else if (!a.groupKnown) lines.push('<p class="small">⚠️ מזהה הקבוצה עדיין לא ידוע — הפרסום יתחיל כשהקבוצה תהיה ידועה.</p>');
+  else if (!a.groupKnown && a.dealsTo !== 'subscribers') lines.push('<p class="small">⚠️ מזהה הקבוצה עדיין לא ידוע — הפרסום לקבוצה יתחיל כשהקבוצה תהיה ידועה.</p>');
+  else if (a.dealsTo !== 'group' && a.subscribers === 0) lines.push('<p class="small">⚠️ עדיין אין מנויים בבוט — המבצעים יתחילו להישלח כשמישהו יפתח שיחה עם הבוט וילחץ Start.</p>');
   if (!a.aeConfigured) lines.push('<p class="small">⚠️ ה־API של AliExpress לא מוגדר — אין מאיפה למשוך מוצרים.</p>');
   return lines.join('\n');
 })()}
@@ -5264,6 +5523,19 @@ ${(() => {
 </label>
 <input type="hidden" name="enabled" value="${tgAutoDealState().enabled ? '0' : '1'}">
 <button type="submit">${tgAutoDealState().enabled ? 'כבה פרסום אוטומטי' : 'הפעל פרסום אוטומטי'}</button>
+</form>
+<form method="POST" action="/cashback/setup/autodeal-destination">
+<label>קוד ניהול:
+<input type="password" name="adminCode" autocomplete="off">
+</label>
+<label>לאן לשלוח את המבצעים (אוטומטיים וידניים):
+<select name="dealsTo">
+<option value="subscribers" ${tgDealsTo() === 'subscribers' ? 'selected' : ''}>למנויי הבוט בפרטי</option>
+<option value="group" ${tgDealsTo() === 'group' ? 'selected' : ''}>לקבוצה בלבד (ברירת המחדל)</option>
+<option value="both" ${tgDealsTo() === 'both' ? 'selected' : ''}>למנויי הבוט ולקבוצה</option>
+</select>
+</label>
+<button type="submit">שמור יעד מבצעים</button>
 </form>
 <form method="POST" action="/cashback/setup/autodeal-limit">
 <label>קוד ניהול:
@@ -5294,9 +5566,12 @@ ${(() => {
 <button type="submit">${tgAutoDealState().shabbatPause ? 'כבה עצירת שבת' : 'הפעל עצירת שבת'}</button>
 </form>
 <p class="small">איך זה עובד: הבוט מושך מוצרים חמים מ־AliExpress ומפרסם לבד
-בקבוצה, עד ${cbEscapeHtml(tgAutoDealState().dailyLimit)} מבצעים ביום, רק בין ${cbEscapeHtml(tgHourLabel(tgAutoDealState().startHour))} ל־${cbEscapeHtml(tgHourLabel(tgAutoDealState().endHour))}.
-אותו מוצר לא מתפרסם שוב תוך 30 יום. הכפתור הידני מפרסם מיד מבצע אחד —
-גם מחוץ לשעות וגם כשהפרסום האוטומטי כבוי.
+לפי יעד המבצעים שמוגדר למעלה (ברירת המחדל: לקבוצה — שם הקישורים נושאים
+רק את מזהה השותפים שלך. ביעד מנויים: בפרטי לכל מנויי הבוט — כל מי שפתח
+שיחה עם הבוט וקיבל מענה; מנוי מחובר מקבל קישור אישי עם הקאשבק שלו),
+עד ${cbEscapeHtml(tgAutoDealState().dailyLimit)} מבצעים ביום, רק בין ${cbEscapeHtml(tgHourLabel(tgAutoDealState().startHour))} ל־${cbEscapeHtml(tgHourLabel(tgAutoDealState().endHour))}.
+המכסה סופרת סיבובי פרסום, לא נמענים. אותו מוצר לא מתפרסם שוב תוך 30 יום.
+הכפתור הידני מפרסם מיד מבצע אחד — גם מחוץ לשעות וגם כשהפרסום האוטומטי כבוי.
 כשעצירת השבת פעילה (ברירת המחדל), הפרסום האוטומטי נעצר מעצמו שעתיים
 לפני הדלקת נרות ביום שישי וחוזר 45 דקות אחרי שקיעת מוצאי שבת —
 גם אז הכפתור הידני ממשיך לעבוד.</p>
@@ -5658,9 +5933,11 @@ async function handleCashback(req, res, url) {
         return res.end(cbTgResultHtml(false, 'הקישור לא תקין', '<p>קישור המוצר צריך להתחיל ב־http. המבצע לא פורסם.</p>'));
       }
       try {
-        const link = await tgPostDeal({ url: dealUrl, title: cleanText(form.title, 120), price: cleanText(form.price, 40) });
+        // 1.11.4: הפרסום עובר דרך tgPublishDeal — לפי יעד המבצעים.
+        const pub = await tgPublishDeal({ url: dealUrl, title: cleanText(form.title, 120), price: cleanText(form.price, 40) });
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        return res.end(cbTgResultHtml(true, 'המבצע פורסם בקבוצה ✓', '<p>הקישור שפורסם:</p><p dir="ltr">' + cbEscapeHtml(link) + '</p>'));
+        const detail = tgPublishResultDetail(pub);
+        return res.end(cbTgResultHtml(true, tgPublishResultTitle(pub), (detail ? '<p>' + cbEscapeHtml(detail) + '</p>' : '') + '<p>הקישור שפורסם:</p><p dir="ltr">' + cbEscapeHtml(pub.link) + '</p>'));
       } catch (e) {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         return res.end(cbTgResultHtml(false, 'הפרסום לא הצליח', '<p>' + cbEscapeHtml(tgErrorHe(e)) + '</p>'));
@@ -5741,7 +6018,8 @@ async function handleCashback(req, res, url) {
         const r = await tgPostOneAutoDeal({ manual: true });
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         if (r.posted) {
-          return res.end(cbTgResultHtml(true, 'המבצע פורסם בקבוצה ✓', '<p>הקישור שפורסם:</p><p dir="ltr">' + cbEscapeHtml(r.link || '') + '</p>'));
+          const detail = tgPublishResultDetail(r.publish);
+          return res.end(cbTgResultHtml(true, tgPublishResultTitle(r.publish), (detail ? '<p>' + cbEscapeHtml(detail) + '</p>' : '') + '<p>הקישור שפורסם:</p><p dir="ltr">' + cbEscapeHtml(r.link || '') + '</p>'));
         }
         return res.end(cbTgResultHtml(false, 'המבצע לא פורסם', '<p>' + cbEscapeHtml(tgAutoDealSkipHe(r)) + '</p>'));
       } catch (e) {
@@ -5761,7 +6039,25 @@ async function handleCashback(req, res, url) {
       const a = tgAutoDealSetEnabled(on);
       res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
       return res.end(cbTgResultHtml(true, on ? 'הפרסום האוטומטי הופעל ✓' : 'הפרסום האוטומטי כובה',
-        '<p>מעכשיו הבוט ' + (on ? 'יפרסם לבד מבצעים חמים בקבוצה, עד ' + cbEscapeHtml(a.dailyLimit) + ' ביום, בין ' + cbEscapeHtml(tgHourLabel(a.startHour)) + ' ל־' + cbEscapeHtml(tgHourLabel(a.endHour)) + '.' : 'לא יפרסם מבצעים לבד. כפתור הפרסום הידני עדיין עובד.') + '</p>'));
+        '<p>מעכשיו הבוט ' + (on ? 'יפרסם לבד מבצעים חמים (' + cbEscapeHtml(tgDealsToLabel(a.dealsTo)) + '), עד ' + cbEscapeHtml(a.dailyLimit) + ' ביום, בין ' + cbEscapeHtml(tgHourLabel(a.startHour)) + ' ל־' + cbEscapeHtml(tgHourLabel(a.endHour)) + '.' : 'לא יפרסם מבצעים לבד. כפתור הפרסום הידני עדיין עובד.') + '</p>'));
+    }
+
+    // מבצעים אוטומטיים: שינוי יעד המבצעים מדף ההגדרות (1.11.4) — מנויי
+    // הבוט בפרטי / הקבוצה / שניהם. ערך לא חוקי → דף שגיאה, כלום לא נשמר.
+    if (req.method === 'POST' && p === '/cashback/setup/autodeal-destination') {
+      const form = cbParseForm(await readRawBody(req, MAX_BODY_CASHBACK));
+      if (!cbAdminOk(req, { adminCode: form.adminCode }, url)) {
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbSetupErrorHtml('קוד ניהול שגוי', 'הקוד שהוקלד לא נכון, וההגדרה לא השתנתה.'));
+      }
+      const a = tgAutoDealSetDealsTo(form.dealsTo);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      if (!a) {
+        return res.end(cbSetupErrorHtml('יעד לא תקין', 'יעד המבצעים חייב להיות אחד מהשלושה: מנויי הבוט בפרטי, הקבוצה, או שניהם. ההגדרה לא השתנתה.'));
+      }
+      return res.end(cbTgResultHtml(true, 'יעד המבצעים נשמר ✓',
+        '<p>מעכשיו המבצעים (האוטומטיים וגם הידניים מהבוט ומהטופס) יישלחו: <b>' + cbEscapeHtml(tgDealsToLabel(a.dealsTo)) + '</b>.</p>' +
+        (a.dealsTo !== 'group' ? '<p>מנויי הבוט כרגע: ' + cbEscapeHtml(a.subscribers) + '. כל מי שפותח שיחה עם הבוט מצטרף אוטומטית כמנוי; /stop בבוט עוצר את המבצעים אצלו.</p>' : '<p>המבצעים יפורסמו בקבוצת הטלגרם כמו פעם.</p>')));
     }
 
     // מבצעים אוטומטיים: שינוי המכסה היומית מדף ההגדרות (1.9.9) — בלי קוד ובלי GitHub
@@ -6076,7 +6372,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.11.3',
+      version: '1.11.4',
       dataDir: DATA_DIR,
       services: [
         { name: 'statusone', version: '1.8.0', basePath: '/' },
@@ -6146,7 +6442,9 @@ module.exports = { server, cashbackStore, handleCashback, cbImportCsv, cbParseCs
   aeStartAutoSync, aeStopAutoSync, aeAutoSyncTick, aeAutoSyncState, aeSyncIntervalHours, AE_FIRST_SYNC_DELAY_MS,
   tgCall, tgSend, tgSendPhoto, tgSendPhotoUpload, tgDownloadImage, tgLastDealDiag, tgReferralFooter, tgNotifyOwner, tgPostDeal, tgTrackedDealLink, tgDealText, tgDealCaption, tgTranslateTitleToHebrew, tgTitleTranslationBody, tgStatusJson, tgState, tgGroupId, tgOwnerId, tgTokenSet, handleTelegramWebhook,
   tgLinks, tgLinkedCode, tgLinkUser, tgUnlinkUser, tgPersonalShopLink, tgSendPersonalDeal,
-  tgGroupJoins, tgGroupJoinCount, tgMatchInviteCode, tgJoinAttribution, tgRecordGroupJoin, tgPersonalInviteLink, tgGroupJoinsStatusJson, tgGroupJoinsStatusJsonAsync, tgResolveGroupNumericId, tgBotId, tgBotCanInvite, tgErrorDescription, tgInviteErrorIsPermission, tgEnsureWebhook, TG_ALLOWED_UPDATES,
+  tgSubscribe, tgUnsubscribe, tgIsSubscriber, tgSubscriberIds, tgSubscriberCount, tgDealsTo, tgDealsToLabel, tgAutoDealSetDealsTo, tgPublishDeal, tgPublishResultTitle, tgPublishResultDetail, tgIsBlockedError, TG_DEALS_TO_VALUES,
+  __setSubscriberGapMs: (ms) => { const n = Number(ms); if (isFinite(n) && n >= 0) tgSubscriberGapMs = n; },
+  tgGroupJoins, tgGroupJoinCount, tgMatchInviteCode, tgJoinAttribution, tgJoinEvent, tgJoinNotifyText, tgRecordGroupJoin, tgPersonalInviteLink, tgGroupJoinsStatusJson, tgGroupJoinsStatusJsonAsync, tgResolveGroupNumericId, tgBotId, tgBotCanInvite, tgErrorDescription, tgInviteErrorIsPermission, tgEnsureWebhook, TG_ALLOWED_UPDATES,
   __setTitleTranslateTimeoutMs: (ms) => { const n = Number(ms); if (n > 0) tgTitleTranslateTimeoutMs = n; },
   aeFetchHotProducts, aeExtractProductArray, aeNormHotProduct, aeFindImageUrl, aeLooksLikeImageUrl, aeProductIdFromUrl, aeFetchProductInfo, tgAutoDealState, tgAutoDealStatusJson, tgPostOneAutoDeal, tgAutoDealTick, tgStartAutoDeals, tgStopAutoDeals, tgAutoDealSetEnabled, tgAutoDealSetLimit, tgAutoDealSetHours, tgHourLabel, TG_DEAL_TICK_MS, TG_DEAL_FIRST_DELAY_MS,
   tgSunsetUtcMs, tgShabbatWindow, isShabbatPause, tgShabbatStatusJson, tgAutoDealSetShabbatPause, TG_SHABBAT_START_BEFORE_SUNSET_MIN, TG_SHABBAT_END_AFTER_SUNSET_MIN,
