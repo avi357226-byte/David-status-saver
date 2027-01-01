@@ -89,7 +89,7 @@ function orderListResponse(orders) {
     const base = await listen(mod);
     try {
       let r = await get(base, '/health');
-      check('health 1.11.1 + telegramBot not-configured', r.json.version === '1.11.1' && r.json.telegramBot === 'not-configured' && r.json.services.some(s => s.name === 'telegramBot'), JSON.stringify(r.json.version) + '/' + r.json.telegramBot);
+      check('health 1.11.2 + telegramBot not-configured', r.json.version === '1.11.2' && r.json.telegramBot === 'not-configured' && r.json.services.some(s => s.name === 'telegramBot'), JSON.stringify(r.json.version) + '/' + r.json.telegramBot);
       r = await get(base, '/cashback/telegram-status');
       check('telegram-status בלי קוד ניהול → 403', r.status === 403);
       r = await get(base, '/cashback/telegram-status?admin=test-admin');
@@ -1391,6 +1391,85 @@ function orderListResponse(orders) {
       check('חלק יג: טופס הפעלה — המצב חזר לפעיל', onPage.status === 200 && onPage.text.includes('עצירת השבת הופעלה') && mod.tgAutoDealState().shabbatPause === true && mod.isShabbatPause(Date.UTC(2027, 0, 2, 10, 0, 0)) === true, onPage.text.slice(0, 160));
       check('חלק יג: setter ישיר — כיבוי והפעלה', mod.tgAutoDealSetShabbatPause(false).shabbatPause === false && mod.tgAutoDealSetShabbatPause(true).shabbatPause === true);
     } finally { await close(mod); mod.__setAutoDealNow(null); }
+  }
+
+  // ---------- חלק יד: תיקון /invite — מזהה קבוצה מספרי ואבחון שגיאות (1.11.2) ----------
+  {
+    // תרחיש הצלחה: TELEGRAM_GROUP_ID הוא שם משתמש (@...) — היצירה
+    // חייבת לעבור דרך getChat ולהשתמש במזהה המספרי.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-n-'));
+    const mod = freshServer(dir, { token: true, groupId: '@smScannerTest', ownerId: '555' });
+    const calls = [];
+    mod.__setTgTransport(async (method, payload) => {
+      calls.push({ method, payload });
+      if (method === 'getChat') return { id: -100555777, type: 'supergroup', title: 'קבוצת מבצעים' };
+      if (method === 'getMe') return { id: 424242, is_bot: true, first_name: 'בוט מבצעים' };
+      if (method === 'getChatMember') return { status: 'administrator', can_invite_users: true };
+      if (method === 'createChatInviteLink') {
+        return { invite_link: 'https://t.me/+Invite' + String(payload.name || '').replace(/[^A-Za-z0-9]/g, ''), name: payload.name, creator: { id: 424242, is_bot: true }, is_primary: false, creates_join_request: false };
+      }
+      return { message_id: 42 };
+    });
+    const base = await listen(mod);
+    try {
+      let r = await post(base, '/cashback/register', { name: 'מזמין מספרי', phone: '0505555555' });
+      const code1 = r.json.user.code;
+      check('חלק יד: נרשם משתמש', code1 === 'CB-1001', code1);
+      const msg = (uid, text, id) => ({ update_id: id, message: { message_id: id, date: id, chat: { id: uid, type: 'private' }, from: { id: uid }, text } });
+      await webhook(base, msg(888, 'CB-1001', 1));
+      calls.length = 0;
+      await webhook(base, msg(888, '/invite', 2));
+      const getChatCalls = calls.filter(c => c.method === 'getChat');
+      const createCalls = calls.filter(c => c.method === 'createChatInviteLink');
+      check('חלק יד: getChat נקרא עם שם המשתמש', getChatCalls.length === 1 && getChatCalls[0].payload.chat_id === '@smScannerTest', JSON.stringify(calls.map(c => c.method)));
+      check('חלק יד: createChatInviteLink עם המזהה המספרי', createCalls.length === 1 && String(createCalls[0].payload.chat_id) === '-100555777' && createCalls[0].payload.name === 'CB-1001', JSON.stringify(calls));
+      check('חלק יד: /invite — התשובה עם הקישור', sendsTo(calls, '888').some(c => c.payload.text.includes('https://t.me/+InviteCB1001')), JSON.stringify(calls));
+      const resolved = await mod.tgResolveGroupNumericId();
+      check('חלק יד: המזהה המספרי מהמטמון — בלי getChat נוסף', resolved === '-100555777' && calls.filter(c => c.method === 'getChat').length === 1, resolved);
+      r = await get(base, '/cashback/telegram-status', ADMIN);
+      check('חלק יד: telegram-status — botCanInvite=true', !!r.json.groupJoins && r.json.groupJoins.botCanInvite === true, JSON.stringify(r.json.groupJoins));
+      check('חלק יד: telegram-status — lastInviteError ריק אחרי הצלחה', !!r.json.groupJoins && r.json.groupJoins.lastInviteError === null, JSON.stringify(r.json.groupJoins));
+    } finally { await close(mod); }
+  }
+  {
+    // תרחיש הרשאה חסרה: createChatInviteLink נכשל ב־"not enough
+    // rights" — המשתמש מקבל הסבר מדויק, והשגיאה נרשמת לסטטוס.
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-o-'));
+    const mod = freshServer(dir, { token: true, groupId: '@smScannerTest', ownerId: '555' });
+    const calls = [];
+    mod.__setTgTransport(async (method, payload) => {
+      calls.push({ method, payload });
+      if (method === 'getChat') return { id: -100555777, type: 'supergroup', title: 'קבוצת מבצעים' };
+      if (method === 'getMe') return { id: 424242, is_bot: true, first_name: 'בוט מבצעים' };
+      if (method === 'getChatMember') return { status: 'administrator', can_invite_users: false };
+      if (method === 'createChatInviteLink') {
+        const e = new Error('tg_api_error: Bad Request: not enough rights to create an invite link');
+        e.code = 'tg_api_error';
+        e.tgDescription = 'Bad Request: not enough rights to create an invite link';
+        throw e;
+      }
+      return { message_id: 42 };
+    });
+    const base = await listen(mod);
+    try {
+      let r = await post(base, '/cashback/register', { name: 'מזמין הרשאות', phone: '0506666666' });
+      const code1 = r.json.user.code;
+      const msg = (uid, text, id) => ({ update_id: id, message: { message_id: id, date: id, chat: { id: uid, type: 'private' }, from: { id: uid }, text } });
+      await webhook(base, msg(888, code1, 1));
+      calls.length = 0;
+      await webhook(base, msg(888, '/invite', 2));
+      check('חלק יד: כשל הרשאה — תשובת ההסבר המדויקת', sendsTo(calls, '888').some(c => c.payload.text.includes('לבוט אין הרשאת הזמנת משתמשים בקבוצה')), JSON.stringify(calls));
+      check('חלק יד: כשל הרשאה — createChatInviteLink נקרא עם המספרי', calls.filter(c => c.method === 'createChatInviteLink').every(c => String(c.payload.chat_id) === '-100555777'), JSON.stringify(calls));
+      const rec = mod.cashbackStore.data.groupJoins && mod.cashbackStore.data.groupJoins.lastInviteError;
+      check('חלק יד: lastInviteError נרשם ב־store עם תיאור וזמן', !!rec && String(rec.description).includes('not enough rights') && typeof rec.at === 'number' && rec.at > 0, JSON.stringify(rec));
+      r = await get(base, '/cashback/telegram-status', ADMIN);
+      check('חלק יד: telegram-status — lastInviteError חשוף', !!r.json.groupJoins && !!r.json.groupJoins.lastInviteError && String(r.json.groupJoins.lastInviteError.description).includes('not enough rights'), JSON.stringify(r.json.groupJoins));
+      check('חלק יד: telegram-status — botCanInvite=false', !!r.json.groupJoins && r.json.groupJoins.botCanInvite === false, JSON.stringify(r.json.groupJoins));
+      check('חלק יד: tgInviteErrorIsPermission — מזהה ולא מזהה', mod.tgInviteErrorIsPermission('Bad Request: not enough rights to create an invite link') === true && mod.tgInviteErrorIsPermission('Bad Request: chat not found') === false);
+      const plainErr = new Error('tg_api_error: Forbidden: bot was blocked by the user');
+      plainErr.code = 'tg_api_error';
+      check('חלק יד: tgErrorDescription — פירוק מההודעה כשאין שדה', mod.tgErrorDescription(plainErr) === 'Forbidden: bot was blocked by the user', mod.tgErrorDescription(plainErr));
+    } finally { await close(mod); }
   }
 
   console.log('\nתוצאה: ' + pass + ' עברו, ' + fail + ' נכשלו');

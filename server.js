@@ -3736,6 +3736,7 @@ async function tgPersonalShopLink(code) {
 // הנתונים נשמרים ב־cashbackStore.data.groupJoins:
 //   links: { CB-code: { link, name, createdAt } } — קישור אישי פעיל אחד לכל משתמש
 //   joins: [ { code, userId, firstName, at } ] — הצטרפויות שנזקפו
+//   lastInviteError: { description, at } | null — כשל היצירה האחרון (1.11.2)
 // כדי שטלגרם ישלח בכלל עדכוני chat_member, ה־webhook חייב להירשם עם
 // allowed_updates שכולל 'chat_member' — ראו TG_ALLOWED_UPDATES:
 // גם בטופס החיבור בדף ההגדרות וגם ברישום האוטומטי בעליית השרת.
@@ -3807,30 +3808,106 @@ function tgHandleChatMember(cm) {
   if (cm.chat.type === 'group' || cm.chat.type === 'supergroup') tgObserveGroup(cm.chat.id);
   tgRecordGroupJoin(cm);
 }
+// ---------- תיקון /invite (חדש ב־1.11.2): מזהה קבוצה מספרי + אבחון ----------
+// בחי (1.11.1) יצירת הקישור נכשלה: TELEGRAM_GROUP_ID מוגדר כשם המשתמש
+// "@smScanner", ו־createChatInviteLink כנראה דוחה שם משתמש כ־chat_id.
+// לכן לפני היצירה פותרים את המזהה המספרי של הקבוצה דרך getChat (שכן
+// מקבל @username), שומרים אותו במטמון בזיכרון, ויוצרים עם המספרי.
+// אם המזהה המוגדר כבר מספרי — משתמשים בו כמו שהוא, בלי קריאה נוספת.
+let tgGroupNumericIdCache = '';
+async function tgResolveGroupNumericId() {
+  if (tgGroupNumericIdCache) return tgGroupNumericIdCache;
+  const gid = tgGroupId();
+  if (!gid) { const e = new Error('tg_no_group'); e.code = 'tg_no_group'; throw e; }
+  if (/^-?\d+$/.test(gid)) { tgGroupNumericIdCache = gid; return gid; }
+  const chat = await tgCall('getChat', { chat_id: gid });
+  if (chat && chat.id != null) { tgGroupNumericIdCache = String(chat.id); return tgGroupNumericIdCache; }
+  const e = new Error('tg_no_group'); e.code = 'tg_no_group'; throw e;
+}
+// המזהה של הבוט עצמו (מה־getMe), למטמון — לבדיקת החברות שלו בקבוצה.
+let tgBotIdCache = null;
+async function tgBotId() {
+  if (tgBotIdCache != null) return tgBotIdCache;
+  const me = await tgCall('getMe', {});
+  if (me && me.id != null) tgBotIdCache = me.id;
+  return tgBotIdCache;
+}
+// תיאור השגיאה של טלגרם מתוך חריגת tgCall: קודם מהשדה שהוצמד ב־1.11.2,
+// ואם אין (למשל transport מזויף בבדיקות) — פירוק מתוך הודעת השגיאה.
+function tgErrorDescription(e) {
+  if (!e) return '';
+  if (e.tgDescription) return String(e.tgDescription);
+  const m = String(e.message || '');
+  const i = m.indexOf('tg_api_error: ');
+  return (i >= 0 ? m.slice(i + 'tg_api_error: '.length) : m).slice(0, 300);
+}
+// האם תיאור השגיאה מצביע על הרשאת מנהל חסרה (ולא על תקלה זמנית)?
+function tgInviteErrorIsPermission(desc) {
+  return /not enough rights|insufficient rights|rights|permission/i.test(String(desc || ''));
+}
+// רושם את כשל יצירת הקישור האחרון ב־groupJoins.lastInviteError
+// (תיאור + חותמת זמן) כדי שייראה ב־telegram-status, ושומר.
+function tgRecordInviteError(e) {
+  const g = tgGroupJoins();
+  g.lastInviteError = { description: tgErrorDescription(e), at: Date.now() };
+  try { cashbackStore.save(); } catch (err) { /* הרישום נשמר בזיכרון בכל מקרה */ }
+}
+// האם לבוט יש הרשאת הזמנת משתמשים בקבוצה (getChatMember על עצמו):
+// true/false כשאפשר לדעת, null כשלא (אין טוקן/קבוצה, או קריאה נכשלה).
+async function tgBotCanInvite() {
+  try {
+    if (!tgTokenSet() || !tgGroupId()) return null;
+    const botId = await tgBotId();
+    if (botId == null) return null;
+    let chatId;
+    try { chatId = await tgResolveGroupNumericId(); } catch (e) { chatId = tgGroupId(); }
+    const member = await tgCall('getChatMember', { chat_id: chatId, user_id: botId });
+    if (!member || !member.status) return null;
+    if (member.status === 'creator') return true;
+    if (member.status === 'administrator') return member.can_invite_users === true;
+    return false;
+  } catch (e) { return null; }
+}
 // קישור ההזמנה האישי של משתמש: אם כבר נוצר לו אחד — מחזירים את
 // השמור (קישור פעיל אחד לכל משתמש); אחרת יוצרים דרך ה־API עם
 // name = הקוד שלו, שומרים ומחזירים. דורש שהבוט יהיה מנהל בקבוצה
-// עם הרשאת הזמנה (ברירת מחדל למנהלים).
+// עם הרשאת הזמנה (ברירת מחדל למנהלים). היצירה נעשית עם המזהה
+// המספרי של הקבוצה (1.11.2); כל כשל נרשם ב־groupJoins.lastInviteError
+// ומוצלח מנקה רישום קודם.
 async function tgPersonalInviteLink(code) {
   const g = tgGroupJoins();
   const existing = g.links[code];
   if (existing && existing.link) return existing;
-  const groupId = tgGroupId();
-  if (!groupId) { const e = new Error('tg_no_group'); e.code = 'tg_no_group'; throw e; }
-  const res = await tgCall('createChatInviteLink', { chat_id: groupId, name: String(code) });
-  const link = res && String(res.invite_link || '');
-  if (!link) { const e = new Error('tg_no_invite_link'); e.code = 'tg_no_invite_link'; throw e; }
-  g.links[code] = { link, name: String(code), createdAt: Date.now() };
-  try { cashbackStore.save(); } catch (e) { /* כנ"ל */ }
-  return g.links[code];
+  if (!tgGroupId()) { const e = new Error('tg_no_group'); e.code = 'tg_no_group'; throw e; }
+  try {
+    const numericId = await tgResolveGroupNumericId();
+    const res = await tgCall('createChatInviteLink', { chat_id: numericId, name: String(code) });
+    const link = res && String(res.invite_link || '');
+    if (!link) { const e = new Error('tg_no_invite_link'); e.code = 'tg_no_invite_link'; throw e; }
+    g.links[code] = { link, name: String(code), createdAt: Date.now() };
+    g.lastInviteError = null;
+    try { cashbackStore.save(); } catch (e) { /* כנ"ל */ }
+    return g.links[code];
+  } catch (e) {
+    tgRecordInviteError(e);
+    throw e;
+  }
 }
 // סיכום הצטרפויות ל־/cashback/telegram-status (ניהול בלבד): סך הכול
-// ופירוט לפי מזמין — בלי מזהי טלגרם של המצטרפים.
+// ופירוט לפי מזמין — בלי מזהי טלגרם של המצטרפים. כולל (1.11.2) את
+// כשל יצירת הקישור האחרון, אם היה.
 function tgGroupJoinsStatusJson() {
   const g = tgGroupJoins();
   const byInviter = {};
   for (const j of g.joins) { if (j && j.code) byInviter[j.code] = (byInviter[j.code] || 0) + 1; }
-  return { totalGroupJoins: g.joins.length, groupJoinsByInviter: byInviter, personalInviteLinks: Object.keys(g.links).length };
+  return { totalGroupJoins: g.joins.length, groupJoinsByInviter: byInviter, personalInviteLinks: Object.keys(g.links).length, lastInviteError: g.lastInviteError || null };
+}
+// כמו הסיכום הרגיל + botCanInvite: האם לבוט יש הרשאת הזמנה בקבוצה
+// (בדיקה חיה מול טלגרם, 1.11.2) — לשימוש נתיב ה־telegram-status.
+async function tgGroupJoinsStatusJsonAsync() {
+  const base = tgGroupJoinsStatusJson();
+  base.botCanInvite = await tgBotCanInvite();
+  return base;
 }
 // רישום ה־webhook מחדש בעליית השרת (1.11.0): נדרש פעם אחת כדי
 // שטלגרם יתחיל לשלוח עדכוני chat_member (allowed_updates חדש) —
@@ -3864,8 +3941,10 @@ async function tgCall(method, payload) {
   let json = null;
   try { json = await resp.json(); } catch (e) { /* גוף לא JSON */ }
   if (!json || !json.ok) {
-    const err = new Error('tg_api_error: ' + String((json && json.description) || ('HTTP ' + resp.status)).slice(0, 160));
+    const desc = String((json && json.description) || ('HTTP ' + resp.status));
+    const err = new Error('tg_api_error: ' + desc.slice(0, 160));
     err.code = 'tg_api_error';
+    err.tgDescription = desc; // תיאור השגיאה המלא של טלגרם (1.11.2) — לאבחון בלי לחשוף למשתמש
     throw err;
   }
   return json.result;
@@ -3945,8 +4024,10 @@ async function tgSendPhotoUpload(chatId, img, caption, extra) {
   let json = null;
   try { json = await resp.json(); } catch (e) { /* גוף לא JSON */ }
   if (!json || !json.ok) {
-    const err = new Error('tg_api_error: ' + String((json && json.description) || ('HTTP ' + resp.status)).slice(0, 160));
+    const desc = String((json && json.description) || ('HTTP ' + resp.status));
+    const err = new Error('tg_api_error: ' + desc.slice(0, 160));
     err.code = 'tg_api_error';
+    err.tgDescription = desc;
     throw err;
   }
   return json.result;
@@ -4363,7 +4444,11 @@ async function tgHandleUpdate(upd) {
         'עד עכשיו הצטרפו דרכך: ' + count + ' 👥\n' +
         'לצפייה במספר בכל רגע כתוב /myjoins');
     } catch (e) {
-      if (tgTokenSet()) await tgSend(chat.id, 'מצטער, לא הצלחתי ליצור את קישור ההזמנה כרגע. נסה שוב בעוד כמה דקות.');
+      // כשל הרשאה מקבל הסבר מדויק (1.11.2); כל כשל אחר — ההודעה
+      // הגנרית. התיאור המלא נשמר ב־groupJoins.lastInviteError לאבחון.
+      if (tgTokenSet()) await tgSend(chat.id, tgInviteErrorIsPermission(tgErrorDescription(e))
+        ? 'לבוט אין הרשאת הזמנת משתמשים בקבוצה. תן לו את ההרשאה בהגדרות המנהלים של הקבוצה ונסה שוב.'
+        : 'מצטער, לא הצלחתי ליצור את קישור ההזמנה כרגע. נסה שוב בעוד כמה דקות.');
     }
     return;
   }
@@ -5396,7 +5481,7 @@ async function handleCashback(req, res, url) {
     // מצב בוט הטלגרם (1.9.4) — לניהול בלבד. לעולם לא כולל את הטוקן.
     if (req.method === 'GET' && p === '/cashback/telegram-status') {
       if (!cbAdminOk(req, null, url)) return sendJson(res, 403, { error: 'קוד ניהול שגוי' });
-      return sendJson(res, 200, Object.assign(tgStatusJson(), { autoDeals: tgAutoDealStatusJson(), lastDealDiag: tgLastDealDiag(), firstProductKeys: tgFirstProductKeys(), groupJoins: tgGroupJoinsStatusJson() }));
+      return sendJson(res, 200, Object.assign(tgStatusJson(), { autoDeals: tgAutoDealStatusJson(), lastDealDiag: tgLastDealDiag(), firstProductKeys: tgFirstProductKeys(), groupJoins: await tgGroupJoinsStatusJsonAsync() }));
     }
 
     if (req.method === 'GET' && p === '/cashback/admin') {
@@ -5925,7 +6010,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.11.1',
+      version: '1.11.2',
       services: [
         { name: 'statusone', version: '1.8.0', basePath: '/' },
         { name: 'barber-queue', version: '1.0.0', basePath: '/api' },
@@ -5994,7 +6079,7 @@ module.exports = { server, cashbackStore, handleCashback, cbImportCsv, cbParseCs
   aeStartAutoSync, aeStopAutoSync, aeAutoSyncTick, aeAutoSyncState, aeSyncIntervalHours, AE_FIRST_SYNC_DELAY_MS,
   tgCall, tgSend, tgSendPhoto, tgSendPhotoUpload, tgDownloadImage, tgLastDealDiag, tgReferralFooter, tgNotifyOwner, tgPostDeal, tgTrackedDealLink, tgDealText, tgDealCaption, tgTranslateTitleToHebrew, tgTitleTranslationBody, tgStatusJson, tgState, tgGroupId, tgOwnerId, tgTokenSet, handleTelegramWebhook,
   tgLinks, tgLinkedCode, tgLinkUser, tgUnlinkUser, tgPersonalShopLink, tgSendPersonalDeal,
-  tgGroupJoins, tgGroupJoinCount, tgMatchInviteCode, tgJoinAttribution, tgRecordGroupJoin, tgPersonalInviteLink, tgGroupJoinsStatusJson, tgEnsureWebhook, TG_ALLOWED_UPDATES,
+  tgGroupJoins, tgGroupJoinCount, tgMatchInviteCode, tgJoinAttribution, tgRecordGroupJoin, tgPersonalInviteLink, tgGroupJoinsStatusJson, tgGroupJoinsStatusJsonAsync, tgResolveGroupNumericId, tgBotId, tgBotCanInvite, tgErrorDescription, tgInviteErrorIsPermission, tgEnsureWebhook, TG_ALLOWED_UPDATES,
   __setTitleTranslateTimeoutMs: (ms) => { const n = Number(ms); if (n > 0) tgTitleTranslateTimeoutMs = n; },
   aeFetchHotProducts, aeExtractProductArray, aeNormHotProduct, aeFindImageUrl, aeLooksLikeImageUrl, aeProductIdFromUrl, aeFetchProductInfo, tgAutoDealState, tgAutoDealStatusJson, tgPostOneAutoDeal, tgAutoDealTick, tgStartAutoDeals, tgStopAutoDeals, tgAutoDealSetEnabled, tgAutoDealSetLimit, tgAutoDealSetHours, tgHourLabel, TG_DEAL_TICK_MS, TG_DEAL_FIRST_DELAY_MS,
   tgSunsetUtcMs, tgShabbatWindow, isShabbatPause, tgShabbatStatusJson, tgAutoDealSetShabbatPause, TG_SHABBAT_START_BEFORE_SUNSET_MIN, TG_SHABBAT_END_AFTER_SUNSET_MIN,
