@@ -89,7 +89,7 @@ function orderListResponse(orders) {
     const base = await listen(mod);
     try {
       let r = await get(base, '/health');
-      check('health 1.11.2 + telegramBot not-configured', r.json.version === '1.11.4' && r.json.telegramBot === 'not-configured' && r.json.services.some(s => s.name === 'telegramBot'), JSON.stringify(r.json.version) + '/' + r.json.telegramBot);
+      check('health 1.11.2 + telegramBot not-configured', r.json.version === '1.11.5' && r.json.telegramBot === 'not-configured' && r.json.services.some(s => s.name === 'telegramBot'), JSON.stringify(r.json.version) + '/' + r.json.telegramBot);
       r = await get(base, '/cashback/telegram-status');
       check('telegram-status בלי קוד ניהול → 403', r.status === 403);
       r = await get(base, '/cashback/telegram-status?admin=test-admin');
@@ -1720,6 +1720,62 @@ function orderListResponse(orders) {
       check('חלק טז: tgJoinNotifyText — מיוחס וישיר', mod.tgJoinNotifyText({ firstName: 'דנה', code: 'CB-1001' }).includes('דנה') && mod.tgJoinNotifyText({ firstName: 'דנה', code: 'CB-1001' }).includes('קישור ההזמנה האישי של: CB-1001')
         && mod.tgJoinNotifyText({ firstName: 'דנה', code: '' }).includes('הקישור הכללי'), mod.tgJoinNotifyText({ firstName: 'דנה', code: '' }));
     } finally { await close(mod); }
+  }
+
+  // ---------- חלק יז: כפתורי המשך בדף תוצאת ההרשמה + /start עם קוד (1.11.5) ----------
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-r-'));
+    const mod = freshServer(dir, { token: true, groupId: '@CashMeBackIL', ownerId: '555' });
+    const calls = [];
+    mod.__setTgTransport(fakeTg(calls));
+    const base = await listen(mod);
+    process.env.TELEGRAM_BOT_USERNAME = 'AvrahamCashbackBot';
+    try {
+      // יחידה: בוני הקישורים
+      check('חלק יז: tgBotStartLink — קישור עומק עם הקוד', mod.tgBotStartLink('CB-1001') === 'https://t.me/AvrahamCashbackBot?start=CB-1001', mod.tgBotStartLink('CB-1001'));
+      check('חלק יז: tgGroupPublicLink — נגזר ממזהה הקבוצה המוגדר', mod.tgGroupPublicLink() === 'https://t.me/CashMeBackIL', mod.tgGroupPublicLink());
+
+      // הרשמה מטופס דף ההצטרפות → דף הצלחה עם הקוד בגדול ושני הכפתורים
+      const jf = await postForm(base, '/cashback/register', { name: 'מצטרף מהדף', phone: '0501234567' });
+      check('חלק יז: דף הצלחה — הקוד בגדול', jf.status === 200 && jf.text.includes('נרשמת בהצלחה') && jf.text.includes('class="bigcode"') && jf.text.includes('CB-1001'), 'status=' + jf.status);
+      check('חלק יז: דף הצלחה — כפתור לבוט עם קישור עומק והקוד של הנרשם', jf.text.includes('המשך לבוט בטלגרם') && jf.text.includes('https://t.me/AvrahamCashbackBot?start=CB-1001'), jf.text.slice(0, 500));
+      check('חלק יז: דף הצלחה — כפתור לקבוצת המבצעים', jf.text.includes('הצטרף לקבוצת המבצעים') && jf.text.includes('https://t.me/CashMeBackIL'), jf.text.slice(0, 500));
+      check('חלק יז: דף הצלחה — שורת "מתחבר לבד"', jf.text.includes('והחשבון מתחבר לבד'), jf.text.slice(0, 500));
+
+      // /start עם קוד קיים (קישור העומק מהדף) → חיבור אוטומטי + תשובת "חובר" עם הצעדים הבאים
+      calls.length = 0;
+      await webhook(base, { message: { message_id: 1, chat: { id: 777, type: 'private' }, from: { id: 777 }, text: '/start CB-1001' } });
+      await tick();
+      check('חלק יז: /start עם קוד קיים — החשבון חובר', mod.tgLinkedCode('777') === 'CB-1001', mod.tgLinkedCode('777'));
+      const m777 = sendsTo(calls, '777');
+      check('חלק יז: /start עם קוד קיים — תשובת "החשבון חובר" + צעד הבא /invite', m777.length === 1 && m777[0].payload.text.includes('החשבון חובר') && m777[0].payload.text.includes('/invite'), JSON.stringify(m777.map(c => c.payload.text)));
+      check('חלק יז: /start עם קוד — גם נרשם כמנוי מבצעים (1.11.4)', mod.tgIsSubscriber('777') === true);
+
+      // /start עם קוד לא קיים → אין חיבור, והתשובה היא ברכת ה־/start הרגילה
+      calls.length = 0;
+      await webhook(base, { message: { message_id: 2, chat: { id: 778, type: 'private' }, from: { id: 778 }, text: '/start CB-9999' } });
+      await tick();
+      check('חלק יז: /start עם קוד לא קיים — אין חיבור', mod.tgLinkedCode('778') === '', mod.tgLinkedCode('778'));
+      const m778 = sendsTo(calls, '778');
+      check('חלק יז: /start עם קוד לא קיים — ברכת /start הרגילה, בלי "חובר"', m778.length === 1 && m778[0].payload.text.includes('כאן מקבלים קאשבק') && !m778[0].payload.text.includes('החשבון חובר'), JSON.stringify(m778.map(c => c.payload.text)));
+
+      // /start בלי פרמטר → בדיוק כמו קודם: ברכה רגילה, בלי חיבור
+      calls.length = 0;
+      await webhook(base, { message: { message_id: 3, chat: { id: 779, type: 'private' }, from: { id: 779 }, text: '/start' } });
+      await tick();
+      const m779 = sendsTo(calls, '779');
+      check('חלק יז: /start בלי פרמטר — ברכה רגילה ובלי חיבור', m779.length === 1 && m779[0].payload.text.includes('כאן מקבלים קאשבק') && mod.tgLinkedCode('779') === '', JSON.stringify(m779.map(c => c.payload.text)));
+
+      // בלי TELEGRAM_BOT_USERNAME בתצורה: כפתור הבוט נופל לקישור הרגיל
+      delete process.env.TELEGRAM_BOT_USERNAME;
+      check('חלק יז: בלי שם־משתמש־בוט — tgBotStartLink ריק', mod.tgBotStartLink('CB-1002') === '');
+      const jf2 = await postForm(base, '/cashback/register', { name: 'מצטרף שני', phone: '0507654321' });
+      check('חלק יז: דף הצלחה בלי שם־משתמש — קישור בוט רגיל בלי start', jf2.status === 200 && jf2.text.includes('href="https://t.me/AvrahamCashbackBot"') && !jf2.text.includes('?start='), jf2.text.slice(0, 500));
+      check('חלק יז: דף הצלחה בלי שם־משתמש — כפתור הקבוצה עדיין שם', jf2.text.includes('https://t.me/CashMeBackIL'), jf2.text.slice(0, 500));
+    } finally {
+      delete process.env.TELEGRAM_BOT_USERNAME;
+      await close(mod);
+    }
   }
 
   console.log('\nתוצאה: ' + pass + ' עברו, ' + fail + ' נכשלו');

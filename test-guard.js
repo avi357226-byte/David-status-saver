@@ -55,7 +55,7 @@ const C = { lat: 31.8217, lng: 35.2345 }; // ~5.0 km
   const h = await get(base, '/guard/health');
   check('/guard/health תקין', h.status === 200 && h.json.guard === 'ok');
   const hc = await get(base, '/health');
-  check('/health: גרסה 1.11.2 + guard ok', hc.json.version === '1.11.4' && hc.json.guard === 'ok' &&
+  check('/health: גרסה 1.11.2 + guard ok', hc.json.version === '1.11.5' && hc.json.guard === 'ok' &&
     hc.json.services.some(s => s.name === 'guard' && s.basePath === '/guard'));
 
   // --- הרשמה ---

@@ -7,7 +7,7 @@
 // השומר תחת /guard/* (התראות חירום קהילתיות לאפליקציית "השומר"),
 // והקאשבק תחת /cashback/* (אפליקציית "קאשבק של דוד" — AliExpress בלבד בגרסה ראשונה),
 // ובוט טלגרם לקאשבק תחת /telegram/webhook (חדש ב־1.9.4; מבצעים אוטומטיים
-// מה־API — חדש ב־1.9.8; מנויי מבצעים בבוט + יעד מבצעים ניתן לשינוי — חדש ב־1.11.4) — בדיוק כמו בשרתים המקוריים, בלי לשנות את האפליקציות הקיימות.
+// מה־API — חדש ב־1.9.8; מנויי מבצעים בבוט + יעד מבצעים ניתן לשינוי — חדש ב־1.11.4; כפתורי המשך לטלגרם בדף תוצאת ההרשמה + חיבור אוטומטי ב־/start עם קוד — חדש ב־1.11.5) — בדיוק כמו בשרתים המקוריים, בלי לשנות את האפליקציות הקיימות.
 // אחסון נפרד לכל אפליקציה בתוך DATA_DIR: status/ (data.json + images + videos), barber/ (data.json), family/ (data.json), links/ (data.json), attendance/ (data.json), agent/ (data.json), shawarma/ (data.json), recipes/ (data.json — ספירת מכסת AI יומית בלבד), gabai/ (data.json), guard/ (data.json), cashback/ (data.json).
 'use strict';
 const http = require('http');
@@ -3752,6 +3752,27 @@ function tgSaveState() {
 function tgTokenSet() { return !!TELEGRAM_BOT_TOKEN; }
 function tgGroupId() { return TELEGRAM_GROUP_ID || tgState().groupId || ''; }
 function tgGroupIdSource() { return TELEGRAM_GROUP_ID ? 'env' : (tgState().groupId ? 'stored' : null); }
+// שם המשתמש של הבוט (חדש ב־1.11.5): נקרא ממשתנה הסביבה
+// TELEGRAM_BOT_USERNAME בכל קריאה (בלי @ מוביל). ריק = לא הוגדר.
+function tgBotUsername() {
+  return String(process.env.TELEGRAM_BOT_USERNAME || '').trim().replace(/^@+/, '');
+}
+// קישור עומק לבוט עם הקוד האישי כפרמטר start (1.11.5): מי שמגיע
+// מדף תוצאת ההרשמה לוחץ "התחל" בבוט והחשבון שלו מתחבר לבד
+// (הטיפול ב־/start עם פרמטר — ב־tgHandleUpdate). בלי שם משתמש
+// מוגדר — מחזיר '' והדף נופל לקישור הבוט הרגיל.
+function tgBotStartLink(code) {
+  const u = tgBotUsername();
+  if (!u || !code) return '';
+  return 'https://t.me/' + u + '?start=' + encodeURIComponent(String(code));
+}
+// הקישור הציבורי של קבוצת המבצעים (1.11.5): רק כשהמזהה המוגדר הוא
+// שם משתמש (@name). למזהה מספרי אין קישור t.me ציבורי — ואז ''.
+function tgGroupPublicLink() {
+  const name = String(tgGroupId() || '').trim().replace(/^@+/, '');
+  if (!name || /^-?\d+$/.test(name)) return '';
+  return 'https://t.me/' + name;
+}
 function tgOwnerId() { return TELEGRAM_OWNER_ID || tgState().ownerId || ''; }
 function tgOwnerIdSource() { return TELEGRAM_OWNER_ID ? 'env' : (tgState().ownerId ? 'stored' : null); }
 // ---------- מנויי מבצעים בבוט (חדש ב־1.11.4) ----------
@@ -4603,6 +4624,22 @@ async function tgHandleUpdate(upd) {
     return;
   }
   if (/^\/start\b/.test(text)) {
+    // חיבור אוטומטי מקישור עומק (חדש ב־1.11.5): /start <קוד אישי> —
+    // ככה מגיעים מדף תוצאת ההרשמה של /cashback/join. קוד של משתמש
+    // קיים → חיבור בדיוק כמו בשליחת הקוד כהודעה רגילה, ותשובת
+    // "החשבון חובר" עם הצעדים הבאים. בלי פרמטר, או עם פרמטר שאינו
+    // קוד קיים — נופלים להתנהגות ה־/start הרגילה שמתחת, בלי שינוי.
+    const startParam = (trimmed.match(/^\/start\s+(\S+)/) || [])[1] || '';
+    if (fromId && startParam) {
+      const linkedUser = tgLinkUser(fromId, startParam);
+      if (linkedUser) {
+        if (tgTokenSet()) await tgSend(chat.id,
+          'החשבון חובר ✓ הגעת מדף ההצטרפות, והחשבון שלך (<b dir="ltr">' + tgEsc(linkedUser.code) + '</b>) מחובר לבוט.\n' +
+          'מעכשיו שלח לי קישור של מוצר ואחזיר לך אותו עם הקאשבק האישי שלך, או כתוב /shop לקישור הקנייה האישי שלך.\n' +
+          'כתוב /invite לקישור הזמנה אישי לקבוצת המבצעים — כל מי שמצטרף דרכו נספר על שמך.');
+        return;
+      }
+    }
     // שומרים את מזהה הבעלים מה־/start הראשון (גיבוי כש־TELEGRAM_OWNER_ID ריק)
     if (fromId) {
       const st = tgState();
@@ -5746,10 +5783,39 @@ function cbJoinResultHtml(ok, title, innerHtml) {
 body{font-family:Arial,sans-serif;background:#121212;color:#F5F5F5;margin:16px;line-height:1.6}
 .ok{color:#A5D6A7;font-size:24px}.err{color:#EF9A9A;font-size:22px}
 .card{background:#1A1A1A;border:1px solid #333;border-radius:10px;padding:14px;margin-top:12px;max-width:640px;word-break:break-all}
+.bigcode{font-size:34px;font-weight:bold;letter-spacing:1px;margin:4px 0}
+.btn{display:inline-block;background:#2E7D32;color:#fff;text-decoration:none;font-size:18px;padding:12px 22px;border-radius:8px;margin:4px 0}
+.btn.alt{background:#1565C0}
 </style></head><body>
 <p class="${ok ? 'ok' : 'err'}">${cbEscapeHtml(title)}</p>
 <div class="card">${innerHtml}</div>
 </body></html>`;
+}
+// תוכן דף ההצלחה של הרשמה מדף ההצטרפות (חדש ב־1.11.5): הקוד האישי
+// בגדול, שורת הסבר, וכפתורי המשך — לבוט בטלגרם (קישור עומק עם
+// הקוד: בבוט לוחצים "התחל" והחשבון מתחבר לבד) ולקבוצת המבצעים
+// (רק כשלמזהה הקבוצה יש קישור ציבורי). בלי שם־משתמש־בוט מוגדר
+// בתצורה — כפתור הבוט מצביע על קישור הבוט הרגיל, וההסבר אומר
+// לשלוח לבוט את הקוד.
+function cbJoinSuccessHtml(u) {
+  const startLink = tgBotStartLink(u.code);
+  const botHref = startLink || 'https://t.me/AvrahamCashbackBot';
+  const botNote = startLink
+    ? 'בבוט לוחצים "התחל" והחשבון מתחבר לבד — בלי להקליד את הקוד.'
+    : 'בבוט שלח את הקוד האישי שלך כדי לחבר את החשבון.';
+  let h = '<p>הקוד האישי שלך:</p>'
+    + '<p class="bigcode" dir="ltr">' + cbEscapeHtml(u.code) + '</p>'
+    + '<p>' + botNote + '</p>'
+    + '<p><a class="btn" href="' + cbEscapeHtml(botHref) + '">המשך לבוט בטלגרם 🤖</a></p>';
+  const groupLink = tgGroupPublicLink();
+  if (groupLink) {
+    h += '<p><a class="btn alt" href="' + cbEscapeHtml(groupLink) + '">הצטרף לקבוצת המבצעים 📣</a></p>';
+  }
+  h += '<p>אפשר גם באפליקציה: פתח את אפליקציית Cash Me Back והירשם בה עם אותו מספר טלפון — תקבל את אותו קוד, והקאשבק יתחיל להיצבר לך.</p>';
+  if (u.referredBy) {
+    h += '<p>הצטרפת דרך חבר (<b dir="ltr">' + cbEscapeHtml(u.referredBy) + '</b>) — הבונוס שלו יתקבל כשתעשה את הקנייה הראשונה שלך 🎁</p>';
+  }
+  return h;
 }
 // דף התוצאה של "קישור ההזמנה הראשי שלי" מדף ההגדרות (1.10.4): הקישור
 // כטקסט פשוט לבחירה והעתקה, תאריך התוקף, ותנאי 3 הימים — כתוב ברור.
@@ -6200,13 +6266,12 @@ async function handleCashback(req, res, url) {
       }
       cashbackStore.save();
       if (isForm) {
-        // תשובת HTML להרשמה מדף ההצטרפות (1.10.4): הקוד האישי + הסבר
-        // קצר איך מתחברים באפליקציה עם אותו טלפון.
+        // תשובת HTML להרשמה מדף ההצטרפות (1.10.4; כפתורי המשך
+        // לטלגרם — חדש ב־1.11.5): הקוד האישי בגדול + כפתור לבוט
+        // (קישור עומק שמחבר את החשבון לבד בלחיצת "התחל") וכפתור
+        // לקבוצת המבצעים — ראו cbJoinSuccessHtml.
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        return res.end(cbJoinResultHtml(true, 'נרשמת בהצלחה ✓',
-          '<p>הקוד האישי שלך: <b dir="ltr">' + cbEscapeHtml(u.code) + '</b></p>'
-          + '<p>עכשיו פתח את אפליקציית Cash Me Back והירשם בה עם אותו מספר טלפון — תקבל את אותו קוד, והקאשבק יתחיל להיצבר לך.</p>'
-          + (u.referredBy ? '<p>הצטרפת דרך חבר (<b dir="ltr">' + cbEscapeHtml(u.referredBy) + '</b>) — הבונוס שלו יתקבל כשתעשה את הקנייה הראשונה שלך 🎁</p>' : '')));
+        return res.end(cbJoinResultHtml(true, 'נרשמת בהצלחה ✓', cbJoinSuccessHtml(u)));
       }
       return sendJson(res, 200, { ok: true, user: publicCbUser(u), token, balances: cbBalances(u.code) });
     }
@@ -6372,7 +6437,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.11.4',
+      version: '1.11.5',
       dataDir: DATA_DIR,
       services: [
         { name: 'statusone', version: '1.8.0', basePath: '/' },
@@ -6441,6 +6506,7 @@ if (require.main === module) {
 module.exports = { server, cashbackStore, handleCashback, cbImportCsv, cbParseCsv, cbBalances, cbMapColumns, cbNormCode, cbBonuses, cbReferralInfo, cbResolveReferrer, cbAddCredit, cbInviteSig, cbInviteCheck, cbMakeInviteLink, CB_INVITE_VALID_DAYS, aeCall, aeSign, aeSyncOrders, aeGenerateLink, aeFindSubCode, aeConfigured, cbAeStatusJson,
   aeStartAutoSync, aeStopAutoSync, aeAutoSyncTick, aeAutoSyncState, aeSyncIntervalHours, AE_FIRST_SYNC_DELAY_MS,
   tgCall, tgSend, tgSendPhoto, tgSendPhotoUpload, tgDownloadImage, tgLastDealDiag, tgReferralFooter, tgNotifyOwner, tgPostDeal, tgTrackedDealLink, tgDealText, tgDealCaption, tgTranslateTitleToHebrew, tgTitleTranslationBody, tgStatusJson, tgState, tgGroupId, tgOwnerId, tgTokenSet, handleTelegramWebhook,
+  tgBotUsername, tgBotStartLink, tgGroupPublicLink, cbJoinSuccessHtml,
   tgLinks, tgLinkedCode, tgLinkUser, tgUnlinkUser, tgPersonalShopLink, tgSendPersonalDeal,
   tgSubscribe, tgUnsubscribe, tgIsSubscriber, tgSubscriberIds, tgSubscriberCount, tgDealsTo, tgDealsToLabel, tgAutoDealSetDealsTo, tgPublishDeal, tgPublishResultTitle, tgPublishResultDetail, tgIsBlockedError, TG_DEALS_TO_VALUES,
   __setSubscriberGapMs: (ms) => { const n = Number(ms); if (isFinite(n) && n >= 0) tgSubscriberGapMs = n; },
