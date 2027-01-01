@@ -3638,7 +3638,10 @@ function cbAeStatusJson() {
 // בלבד (אף פעם לא לקבוצה): סיכום אחרי סנכרון API שיצר/עדכן זיכויים, והתראה
 // על בקשת משיכה חדשה. (ג) חדש ב־1.10.7: כל משתמש קאשבק יכול לחבר את
 // חשבונו לבוט בקוד האישי ולקבל המרות קישורים אישיות וקישור קנייה אישי
-// בצ'אט הפרטי — ראו tgLinks/tgHandleUpdate למטה.
+// בצ'אט הפרטי — ראו tgLinks/tgHandleUpdate למטה. (ד) חדש ב־1.11.0:
+// מעקב הזמנות לקבוצה — /invite נותן למחובר קישור הזמנה אישי לקבוצה,
+// ועדכוני chat_member מזכים אותו על כל מצטרף דרך הקישור — ראו את
+// בלוק tgGroupJoins למטה.
 // הטוקן מגיע רק ממשתנה הסביבה TELEGRAM_BOT_TOKEN — אף פעם לא בקוד, לא
 // בדיסק ולא בשום תשובה. מזהי קבוצה/בעלים: TELEGRAM_GROUP_ID /
 // TELEGRAM_OWNER_ID במשתני סביבה; אם ריקים — משתמשים במזהים שנלכדו מה־
@@ -3722,6 +3725,130 @@ async function tgPersonalShopLink(code) {
   let link = await tgTrackedDealLink('https://www.aliexpress.com', code);
   if (link && String(link).indexOf(String(code)) < 0) link = tgAppendSub(link, code);
   return link;
+}
+// ---------- הזמנות אישיות לקבוצה ומעקב הצטרפויות (חדש ב־1.11.0) ----------
+// תוכנית "חבר מביא חבר" בתוך קבוצת הטלגרם עצמה: משתמש מחובר כותב
+// לבוט /invite ומקבל קישור הזמנה אישי לקבוצה (createChatInviteLink
+// עם name = הקוד שלו). כשמישהו מצטרף לקבוצה דרך הקישור, טלגרם שולח
+// עדכון chat_member שכולל את ה־invite_link שדרכו הצטרף — ואנחנו
+// רושמים את ההצטרפות על שם המזמין. כל מצטרף (לפי מזהה טלגרם) נספר
+// פעם אחת בלבד לכל מזמין: יציאה וחזרה לא סופרות שוב.
+// הנתונים נשמרים ב־cashbackStore.data.groupJoins:
+//   links: { CB-code: { link, name, createdAt } } — קישור אישי פעיל אחד לכל משתמש
+//   joins: [ { code, userId, firstName, at } ] — הצטרפויות שנזקפו
+// כדי שטלגרם ישלח בכלל עדכוני chat_member, ה־webhook חייב להירשם עם
+// allowed_updates שכולל 'chat_member' — ראו TG_ALLOWED_UPDATES:
+// גם בטופס החיבור בדף ההגדרות וגם ברישום האוטומטי בעליית השרת.
+const TG_ALLOWED_UPDATES = ['message', 'channel_post', 'my_chat_member', 'chat_member'];
+function tgGroupJoins() {
+  const d = cashbackStore.data;
+  if (!d.groupJoins || typeof d.groupJoins !== 'object' || Array.isArray(d.groupJoins)) d.groupJoins = { links: {}, joins: [] };
+  const g = d.groupJoins;
+  if (!g.links || typeof g.links !== 'object' || Array.isArray(g.links)) g.links = {};
+  if (!Array.isArray(g.joins)) g.joins = [];
+  return g;
+}
+function tgGroupJoinCount(code) {
+  return tgGroupJoins().joins.filter(j => j && j.code === code).length;
+}
+// איזה קוד עומד מאחורי invite_link מעדכון הצטרפות: קודם התאמה לפי
+// כתובת הקישור המדויקת שנשמרה, אחר כך לפי שם הקישור (= הקוד) —
+// ובשם מסתפקים רק אם בעדכון אין כתובת או שהיא זהה לשמורה, כדי
+// שקישור זר עם שם מתחזה לא יזכה אף אחד.
+function tgMatchInviteCode(inv, links) {
+  if (!inv || typeof inv !== 'object' || !links || typeof links !== 'object') return '';
+  const url = String(inv.invite_link || '').trim();
+  const name = String(inv.name || '').trim();
+  if (url) {
+    for (const code of Object.keys(links)) {
+      const rec = links[code];
+      if (rec && rec.link && String(rec.link) === url) return code;
+    }
+  }
+  if (name && links[name] && links[name].link) {
+    if (!url || String(links[name].link) === url) return name;
+  }
+  return '';
+}
+// האם עדכון chat_member הוא הצטרפות חדשה לקבוצה דרך קישור אישי מוכר,
+// ואם כן — מחזיר { code, userId, firstName }; אחרת null. מעבר שהוא
+// יציאה, קידום למנהל, הצטרפות בלי קישור/עם קישור לא מוכר, או בוט —
+// לא נספרים. טהור (בלי I/O) כדי שיהיה אפשר לבדוק אותו ישירות.
+function tgJoinAttribution(cm, links) {
+  if (!cm || typeof cm !== 'object') return null;
+  const chat = cm.chat || {};
+  if (chat.type !== 'group' && chat.type !== 'supergroup') return null;
+  const oldStatus = cm.old_chat_member && cm.old_chat_member.status;
+  const newMember = cm.new_chat_member || {};
+  const newStatus = newMember.status;
+  const wasIn = oldStatus === 'member' || oldStatus === 'administrator' || oldStatus === 'creator' || oldStatus === 'restricted';
+  const isIn = newStatus === 'member' || newStatus === 'administrator' || newStatus === 'creator';
+  if (wasIn || !isIn) return null;
+  const user = newMember.user || {};
+  if (user.id == null || user.is_bot) return null;
+  const code = tgMatchInviteCode(cm.invite_link, links);
+  if (!code) return null;
+  return { code, userId: String(user.id), firstName: String(user.first_name || '') };
+}
+// רושם הצטרפות מהעדכון (עם מניעת כפילות לפי מזהה טלגרם לכל מזמין)
+// ושומר. מחזיר את הרשומה שנוצרה, או null אם לא נזקף כלום.
+function tgRecordGroupJoin(cm) {
+  const g = tgGroupJoins();
+  const attr = tgJoinAttribution(cm, g.links);
+  if (!attr) return null;
+  if (g.joins.some(j => j && j.code === attr.code && String(j.userId) === attr.userId)) return null;
+  const rec = { code: attr.code, userId: attr.userId, firstName: attr.firstName, at: Date.now() };
+  g.joins.push(rec);
+  try { cashbackStore.save(); } catch (e) { /* הרישום נשמר בזיכרון בכל מקרה */ }
+  return rec;
+}
+function tgHandleChatMember(cm) {
+  if (!cm || !cm.chat) return;
+  if (cm.chat.type === 'group' || cm.chat.type === 'supergroup') tgObserveGroup(cm.chat.id);
+  tgRecordGroupJoin(cm);
+}
+// קישור ההזמנה האישי של משתמש: אם כבר נוצר לו אחד — מחזירים את
+// השמור (קישור פעיל אחד לכל משתמש); אחרת יוצרים דרך ה־API עם
+// name = הקוד שלו, שומרים ומחזירים. דורש שהבוט יהיה מנהל בקבוצה
+// עם הרשאת הזמנה (ברירת מחדל למנהלים).
+async function tgPersonalInviteLink(code) {
+  const g = tgGroupJoins();
+  const existing = g.links[code];
+  if (existing && existing.link) return existing;
+  const groupId = tgGroupId();
+  if (!groupId) { const e = new Error('tg_no_group'); e.code = 'tg_no_group'; throw e; }
+  const res = await tgCall('createChatInviteLink', { chat_id: groupId, name: String(code) });
+  const link = res && String(res.invite_link || '');
+  if (!link) { const e = new Error('tg_no_invite_link'); e.code = 'tg_no_invite_link'; throw e; }
+  g.links[code] = { link, name: String(code), createdAt: Date.now() };
+  try { cashbackStore.save(); } catch (e) { /* כנ"ל */ }
+  return g.links[code];
+}
+// סיכום הצטרפויות ל־/cashback/telegram-status (ניהול בלבד): סך הכול
+// ופירוט לפי מזמין — בלי מזהי טלגרם של המצטרפים.
+function tgGroupJoinsStatusJson() {
+  const g = tgGroupJoins();
+  const byInviter = {};
+  for (const j of g.joins) { if (j && j.code) byInviter[j.code] = (byInviter[j.code] || 0) + 1; }
+  return { totalGroupJoins: g.joins.length, groupJoinsByInviter: byInviter, personalInviteLinks: Object.keys(g.links).length };
+}
+// רישום ה־webhook מחדש בעליית השרת (1.11.0): נדרש פעם אחת כדי
+// שטלגרם יתחיל לשלוח עדכוני chat_member (allowed_updates חדש) —
+// בלי שדוד יצטרך להריץ שוב את טופס החיבור. רץ רק כשידועה כתובת
+// השרת (RENDER_EXTERNAL_URL, ש־Render קובע לבד); כל כשל רק נרשם
+// ללוג ולא מפריע לעלייה.
+async function tgEnsureWebhook() {
+  if (!tgTokenSet()) return false;
+  const base = String(process.env.RENDER_EXTERNAL_URL || '').trim().replace(/\/+$/, '');
+  if (!/^https:\/\//i.test(base)) return false;
+  try {
+    await tgCall('setWebhook', { url: base + '/telegram/webhook', drop_pending_updates: false, allowed_updates: TG_ALLOWED_UPDATES });
+    console.log('telegram webhook re-registered with chat_member updates');
+    return true;
+  } catch (e) {
+    console.error('telegram webhook re-register failed:', e.message);
+    return false;
+  }
 }
 function tgEsc(s) {
   return String(s == null ? '' : s).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
@@ -4111,6 +4238,10 @@ async function tgSendPersonalDeal(chatId, userCode, productUrl, dealTitle, dealP
 // אישית בצ'אט הפרטי, /shop ו־/unlink — בלי לחשוף שום נתון חשבון.
 async function tgHandleUpdate(upd) {
   if (!upd || typeof upd !== 'object') return;
+  // הצטרפות של חבר לקבוצה (1.11.0): אם הצטרף דרך קישור הזמנה אישי —
+  // נזקפת למזמין. מגיע רק כשה־webhook רשום עם chat_member.
+  const cm = upd.chat_member;
+  if (cm) { tgHandleChatMember(cm); return; }
   // הבוט נוסף לקבוצה/שונה הסטטוס שלו בה — לוכדים את מזהה הקבוצה
   const mc = upd.my_chat_member;
   if (mc && mc.chat && (mc.chat.type === 'group' || mc.chat.type === 'supergroup')) {
@@ -4143,7 +4274,8 @@ async function tgHandleUpdate(upd) {
         await tgSend(chat.id,
           'שלום! 👋 כאן מקבלים קאשבק על קניות ב־AliExpress.\n\n' +
           '1️⃣ חבר את החשבון: שלח לי את הקוד האישי שלך מהאפליקציה (למשל CB-1001).\n' +
-          '2️⃣ אחרי החיבור: שלח לי קישור של מוצר ואחזיר לך אותו עם הקאשבק האישי שלך, או כתוב /shop לקישור הקנייה האישי שלך.');
+          '2️⃣ אחרי החיבור: שלח לי קישור של מוצר ואחזיר לך אותו עם הקאשבק האישי שלך, או כתוב /shop לקישור הקנייה האישי שלך.\n' +
+          '3️⃣ כתוב /invite לקישור הזמנה אישי לקבוצת המבצעים — כל מי שמצטרף דרכו נספר על שמך.');
       }
     }
     return;
@@ -4215,13 +4347,46 @@ async function tgHandleUpdate(upd) {
     }
     return;
   }
+  // /invite — קישור הזמנה אישי לקבוצה + כמה הצטרפו דרכו (1.11.0)
+  if (/^\/invite\b/.test(trimmed)) {
+    const linkedCode = tgLinkedCode(fromId);
+    if (!linkedCode) {
+      if (tgTokenSet()) await tgSend(chat.id, TG_LINK_FIRST);
+      return;
+    }
+    try {
+      const inv = await tgPersonalInviteLink(linkedCode);
+      const count = tgGroupJoinCount(linkedCode);
+      if (tgTokenSet()) await tgSend(chat.id,
+        '🔗 קישור ההזמנה האישי שלך לקבוצת המבצעים:\n' + tgEsc(inv.link) + '\n\n' +
+        'שתף אותו — כל מי שמצטרף לקבוצה דרך הקישור הזה נרשם על שמך.\n' +
+        'עד עכשיו הצטרפו דרכך: ' + count + ' 👥\n' +
+        'לצפייה במספר בכל רגע כתוב /myjoins');
+    } catch (e) {
+      if (tgTokenSet()) await tgSend(chat.id, 'מצטער, לא הצלחתי ליצור את קישור ההזמנה כרגע. נסה שוב בעוד כמה דקות.');
+    }
+    return;
+  }
+  // /myjoins — כמה הצטרפו דרך הקישור האישי שלי (1.11.0)
+  if (/^\/myjoins\b/.test(trimmed)) {
+    const linkedCode = tgLinkedCode(fromId);
+    if (!linkedCode) {
+      if (tgTokenSet()) await tgSend(chat.id, TG_LINK_FIRST);
+      return;
+    }
+    const count = tgGroupJoinCount(linkedCode);
+    if (tgTokenSet()) await tgSend(chat.id, count > 0
+      ? '👥 הצטרפו לקבוצה דרך הקישור האישי שלך: ' + count + '\nלקישור עצמו כתוב /invite'
+      : '👥 עוד לא הצטרף אף אחד דרך הקישור האישי שלך.\nכתוב /invite לקבלת הקישור ושתף אותו.');
+    return;
+  }
   // חיבור חשבון (1.10.7): הודעה שהיא קוד בלבד (CB-xxxx) או /link CB-xxxx.
   // חל על כל משתמש — גם על הבעלים (לא מזיק; פרסום עדיין דורש קישור).
   const linkMatch = trimmed.match(/^(?:\/link\s+)?(CB-\d+)$/i) || trimmed.match(/^\/link\s+(\S+)$/i);
   if (linkMatch) {
     const u = tgLinkUser(fromId, linkMatch[1]);
     if (tgTokenSet()) {
-      if (u) await tgSend(chat.id, 'החשבון חובר ✓ מעכשיו שלח לי קישור של מוצר ואחזיר לך אותו עם הקאשבק האישי שלך.\nכתוב לי /shop לקישור הקנייה האישי שלך');
+      if (u) await tgSend(chat.id, 'החשבון חובר ✓ מעכשיו שלח לי קישור של מוצר ואחזיר לך אותו עם הקאשבק האישי שלך.\nכתוב לי /shop לקישור הקנייה האישי שלך, ו־/invite לקישור הזמנה אישי לקבוצת המבצעים');
       else await tgSend(chat.id, 'לא מצאתי קוד כזה. בדוק שהעתקת את הקוד האישי שלך מהאפליקציה בדיוק (למשל CB-1001) ונסה שוב.');
     }
     return;
@@ -4267,6 +4432,11 @@ async function handleTelegramWebhook(req, res) {
 // נתוני ה־store). ברירת מחדל: פעיל מרגע שמזהה הקבוצה ידוע — כפי שדוד
 // ביקש במפורש. כפתור ידני בדף ההגדרות מפרסם מיד מבצע אחד, גם מחוץ
 // לשעות/מכסה וגם כשהאוטומטי כבוי (פעולת מנהל מפורשת, כמו Sync now).
+// עצירת שבת (1.11.1): כשהדגל shabbatPause דלוק (ברירת המחדל), הפרסום
+// האוטומטי נעצר שעתיים לפני הדלקת נרות ביום שישי עד 45 דקות אחרי
+// שקיעת מוצאי שבת. הדלקת נרות = שקיעה − 30 דקות, לכן תחילת ההפסקה
+// היא שקיעת שישי − 150 דקות. הפרסום הידני לא נחסם אף פעם. פירוט
+// ומימוש: isShabbatPause / tgShabbatWindow למטה (ליד tgHourLabel).
 const TG_DEAL_TICK_MS = 60 * 60 * 1000;          // טיק כל שעה
 const TG_DEAL_FIRST_DELAY_MS = 3 * 60 * 1000;    // טיק ראשון ~3 דקות אחרי עליית השרת
 const TG_DEAL_REPOST_DAYS = 30;                  // אותו מוצר — לא שוב תוך 30 יום
@@ -4278,10 +4448,12 @@ function tgDealNow() { return tgDealNowFn(); }
 function tgAutoDealState() {
   const d = cashbackStore.data;
   if (!d.autoDeals || typeof d.autoDeals !== 'object') {
-    d.autoDeals = { enabled: true, dailyLimit: TG_DEAL_DEFAULT_LIMIT, startHour: TG_DEAL_HOUR_START, endHour: TG_DEAL_HOUR_END, posted: [], dayDate: '', dayCount: 0, poolSize: 0, lastTick: 0, lastPost: null };
+    d.autoDeals = { enabled: true, dailyLimit: TG_DEAL_DEFAULT_LIMIT, startHour: TG_DEAL_HOUR_START, endHour: TG_DEAL_HOUR_END, posted: [], dayDate: '', dayCount: 0, poolSize: 0, lastTick: 0, lastPost: null, shabbatPause: true };
   }
   const st = d.autoDeals;
   if (typeof st.enabled !== 'boolean') st.enabled = true;
+  // עצירת שבת אוטומטית (1.11.1): ברירת המחדל — פעילה.
+  if (typeof st.shabbatPause !== 'boolean') st.shabbatPause = true;
   if (typeof st.dailyLimit !== 'number' || !(st.dailyLimit > 0)) st.dailyLimit = TG_DEAL_DEFAULT_LIMIT;
   // שעות פעילות ניתנות לעריכה מדף ההגדרות (1.10.3): התחלה 0–23,
   // סיום 1–24 (24 = חצות), וההתחלה חייבת להיות לפני הסיום.
@@ -4403,6 +4575,9 @@ async function tgPostOneAutoDeal(opts) {
   if (!tgGroupId()) return { posted: 0, skipped: 'tg_no_group' };
   if (!aeConfigured()) return { posted: 0, skipped: 'ae_not_configured' };
   if (!manual) {
+    // עצירת שבת (1.11.1): הטיק והמפרסם חולקים את אותו isShabbatPause,
+    // כך שההתנהגות והסטטוס לעולם לא חלוקים. ידני — לא נחסם.
+    if (isShabbatPause()) return { posted: 0, skipped: 'shabbat' };
     const hour = parseInt(israelParts(tgDealNow()).time.slice(0, 2), 10);
     if (!(hour >= st.startHour && hour < st.endHour)) return { posted: 0, skipped: 'quiet_hours' };
     if (st.dayCount >= st.dailyLimit) return { posted: 0, skipped: 'daily_limit' };
@@ -4454,7 +4629,9 @@ function tgAutoDealStatusJson() {
     aeConfigured: aeConfigured(),
     lastTick: st.lastTick || 0,
     lastPost: st.lastPost || null,
-    nextTickApprox: tgAutoDealSched.nextTickAt || 0
+    nextTickApprox: tgAutoDealSched.nextTickAt || 0,
+    shabbatPause: !!st.shabbatPause,
+    shabbat: tgShabbatStatusJson()
   };
 }
 function tgDealScheduleNext(delayMs) {
@@ -4516,8 +4693,102 @@ function tgAutoDealSetHours(start, end) {
 }
 // תווית שעה לתצוגה: 9 ← "09:00", 24 ← "24:00".
 function tgHourLabel(h) { return String(h).padStart(2, '0') + ':00'; }
+// הפעלה/כיבוי של עצירת השבת מדף ההגדרות (1.11.1): נשמר ב־store כמו
+// שאר ההגדרות של המבצעים האוטומטיים.
+function tgAutoDealSetShabbatPause(on) {
+  const st = tgAutoDealState();
+  st.shabbatPause = !!on;
+  try { cashbackStore.save(); } catch (_) {}
+  return tgAutoDealStatusJson();
+}
+// ---------- עצירת שבת אוטומטית למבצעים האוטומטיים (חדש ב־1.11.1) ----------
+// דוד ביקש שהפרסום האוטומטי ייעצר מעצמו לקראת שבת: ההפסקה מתחילה
+// שעתיים לפני הדלקת נרות ביום שישי ומסתיימת 45 דקות אחרי שקיעת
+// מוצאי שבת (שעון ישראל). הדלקת נרות מחושבת כשקיעה − 30 דקות, לכן
+// תחילת ההפסקה היא שקיעת יום שישי − 150 דקות. השקיעה מחושבת
+// אסטרונומית לבני ברק (32.085, 34.835) בחישוב עצמאי ב־JS טהור, בלי
+// תלויות ובלי קריאת רשת — כך שההפסקה עובדת גם בלי אינטרנט זמין
+// לזמנים מבחוץ. הפרסום הידני (כפתור בדף ההגדרות) לא נחסם בשבת —
+// רק המנוע האוטומטי נעצר, כפי שדוד ביקש.
+const TG_SHABBAT_LAT = 32.085;   // בני ברק — קו רוחב
+const TG_SHABBAT_LON = 34.835;   // בני ברק — קו אורך
+const TG_SHABBAT_CANDLE_BEFORE_SUNSET_MIN = 30;  // הדלקת נרות = שקיעה − 30 דקות
+const TG_SHABBAT_START_BEFORE_CANDLES_MIN = 120; // ההפסקה מתחילה שעתיים לפני הדלקת הנרות
+const TG_SHABBAT_START_BEFORE_SUNSET_MIN = TG_SHABBAT_CANDLE_BEFORE_SUNSET_MIN + TG_SHABBAT_START_BEFORE_CANDLES_MIN; // 150
+const TG_SHABBAT_END_AFTER_SUNSET_MIN = 45;      // מוצאי שבת = שקיעה + 45 דקות
+// שקיעת החמה (חותמת זמן UTC) לתאריך לועזי נתון בבני ברק, בשיטת
+// NOAA הקלאסית (Almanac for Computers, זווית שיא 90.833°). דיוק
+// טיפוסי: כדקה–שתיים מול לוחות מפורסמים (אומת: 1.1.2027 → 16:47
+// שעון ישראל, כשהלוחות אומרים 16:46; הדלקת נרות באותו יום 16:26).
+function tgSunsetUtcMs(y, m, d) {
+  const rad = Math.PI / 180;
+  const N = Math.floor((275 * m) / 9) - Math.floor((m + 9) / 12) * (1 + Math.floor((y - 4 * Math.floor(y / 4) + 2) / 3)) + d - 30;
+  const lngHour = TG_SHABBAT_LON / 15;
+  const t = N + ((18 - lngHour) / 24);
+  const M = (0.9856 * t) - 3.289;
+  let L = M + (1.916 * Math.sin(M * rad)) + (0.020 * Math.sin(2 * M * rad)) + 282.634;
+  L = ((L % 360) + 360) % 360;
+  let RA = Math.atan(0.91764 * Math.tan(L * rad)) / rad;
+  RA = ((RA % 360) + 360) % 360;
+  RA += (Math.floor(L / 90) * 90) - (Math.floor(RA / 90) * 90);
+  RA = RA / 15;
+  const sinDec = 0.39782 * Math.sin(L * rad);
+  const cosDec = Math.cos(Math.asin(sinDec));
+  const cosH = (Math.cos(90.833 * rad) - (sinDec * Math.sin(TG_SHABBAT_LAT * rad))) / (cosDec * Math.cos(TG_SHABBAT_LAT * rad));
+  if (!(cosH >= -1 && cosH <= 1)) return NaN;
+  const H = Math.acos(cosH) / rad / 15;
+  const T = H + RA - (0.06571 * t) - 6.622;
+  let UT = T - lngHour;
+  UT = ((UT % 24) + 24) % 24;
+  return Date.UTC(y, m - 1, d) + Math.round(UT * 3600000);
+}
+// חלון השבת של השבוע שבו נופל ts: יום השבוע נקבע לפי התאריך
+// הישראלי של ts (שישי = שישי של אותו שבוע; שבת = שישי של אתמול;
+// ראשון–חמישי = שישי הקרוב, והבדיקה מול החלון מחזירה ממילא "לא
+// בהפסקה" כי החלון עתידי). מחזיר { start, end, fridaySunset,
+// saturdaySunset } כחותמות זמן.
+function tgShabbatWindow(ts) {
+  const dp = israelParts(ts).date.split('-');
+  const dayMs = Date.UTC(Number(dp[0]), Number(dp[1]) - 1, Number(dp[2]));
+  const dow = new Date(dayMs).getUTCDay(); // 0=ראשון … 5=שישי, 6=שבת (של התאריך עצמו)
+  const friMs = dayMs + (5 - dow) * 86400000;
+  const f = new Date(friMs);
+  const fridaySunset = tgSunsetUtcMs(f.getUTCFullYear(), f.getUTCMonth() + 1, f.getUTCDate());
+  const s = new Date(friMs + 86400000);
+  const saturdaySunset = tgSunsetUtcMs(s.getUTCFullYear(), s.getUTCMonth() + 1, s.getUTCDate());
+  return {
+    fridaySunset, saturdaySunset,
+    start: fridaySunset - TG_SHABBAT_START_BEFORE_SUNSET_MIN * 60000,
+    end: saturdaySunset + TG_SHABBAT_END_AFTER_SUNSET_MIN * 60000
+  };
+}
+// האם הרגע ts (או שעון המבצעים, tgDealNow) בתוך עצירת השבת?
+// זו הפונקציה היחידה שהטיק, המפרסם והסטטוס שואלים — כדי שלא
+// ייווצר מצב שהסטטוס אומר "בהפסקה" אבל הטיק מפרסם, או להפך.
+function isShabbatPause(ts) {
+  const st = tgAutoDealState();
+  if (!st.shabbatPause) return false;
+  const now = (typeof ts === 'number' && isFinite(ts)) ? ts : tgDealNow();
+  const w = tgShabbatWindow(now);
+  return now >= w.start && now < w.end;
+}
+// מצב עצירת השבת ל־telegram-status ולדף ההגדרות: הדגל, האם עכשיו
+// בתוך ההפסקה, וגבולות החלון של השבוע הנוכחי.
+function tgShabbatStatusJson() {
+  const st = tgAutoDealState();
+  const w = tgShabbatWindow(tgDealNow());
+  return {
+    enabled: !!st.shabbatPause,
+    active: isShabbatPause(),
+    start: w.start,
+    end: w.end,
+    fridaySunset: w.fridaySunset,
+    saturdaySunset: w.saturdaySunset
+  };
+}
 function tgAutoDealSkipHe(r) {
   if (r && r.error === 'tg_rate_limited') return 'טלגרם הגביל זמנית את השליחה (429). לא פורסם כלום — נסה שוב מאוחר יותר.';
+  if (r && r.skipped === 'shabbat') return 'עכשיו בתוך עצירת השבת — הפרסום האוטומטי מושהה עד מוצאי שבת. (הפרסום הידני ממשיך לעבוד.)';
   const s = r && r.skipped;
   if (s === 'tg_not_configured') return 'הבוט לא מוגדר בשרת — חסר משתנה הסביבה TELEGRAM_BOT_TOKEN ב־Render.';
   if (s === 'tg_no_group') return 'לא ידוע מזהה הקבוצה — הוסף את הבוט לקבוצה ושלח בה הודעה, או הגדר TELEGRAM_GROUP_ID ב־Render.';
@@ -4823,6 +5094,8 @@ ${(() => {
   lines.push('<p class="small">שעות פעילות: ' + cbEscapeHtml(tgHourLabel(a.startHour)) + '–' + cbEscapeHtml(tgHourLabel(a.endHour)) + ' (שעון ישראל)</p>');
   lines.push('<p class="small">גודל מאגר המוצרים החמים: ' + (a.poolSize ? cbEscapeHtml(a.poolSize) + ' מוצרים' : 'עדיין לא נמשך (יימשך בפרסום הראשון)') + '</p>');
   if (a.lastPost) lines.push('<p class="small">פרסום אחרון: ' + cbEscapeHtml(new Date(a.lastPost.ts).toLocaleString('he-IL')) + (a.lastPost.manual ? ' (ידני)' : ' (אוטומטי)') + '</p>');
+  lines.push('<p class="small">עצירת שבת: ' + (a.shabbatPause ? '<b>פעילה</b> ✓ — הפרסום האוטומטי עוצר שעתיים לפני הדלקת נרות וחוזר 45 דקות אחרי שקיעת מוצאי שבת' : '<b>כבויה</b> ✗ — הפרסום האוטומטי לא נעצר בשבת') + '</p>');
+  if (a.shabbat && a.shabbat.active) lines.push('<p class="small">⏸️ עכשיו בתוך עצירת השבת — הפרסום האוטומטי יחודש במוצאי שבת.</p>');
   if (!a.tokenSet) lines.push('<p class="small">⚠️ הבוט לא מוגדר (חסר TELEGRAM_BOT_TOKEN) — הפרסום לא ירוץ.</p>');
   else if (!a.groupKnown) lines.push('<p class="small">⚠️ מזהה הקבוצה עדיין לא ידוע — הפרסום יתחיל כשהקבוצה תהיה ידועה.</p>');
   if (!a.aeConfigured) lines.push('<p class="small">⚠️ ה־API של AliExpress לא מוגדר — אין מאיפה למשוך מוצרים.</p>');
@@ -4862,10 +5135,20 @@ ${(() => {
 </label>
 <button type="submit">שמור שעות פעילות</button>
 </form>
+<form method="POST" action="/cashback/setup/autodeal-shabbat">
+<label>קוד ניהול:
+<input type="password" name="adminCode" autocomplete="off">
+</label>
+<input type="hidden" name="enabled" value="${tgAutoDealState().shabbatPause ? '0' : '1'}">
+<button type="submit">${tgAutoDealState().shabbatPause ? 'כבה עצירת שבת' : 'הפעל עצירת שבת'}</button>
+</form>
 <p class="small">איך זה עובד: הבוט מושך מוצרים חמים מ־AliExpress ומפרסם לבד
 בקבוצה, עד ${cbEscapeHtml(tgAutoDealState().dailyLimit)} מבצעים ביום, רק בין ${cbEscapeHtml(tgHourLabel(tgAutoDealState().startHour))} ל־${cbEscapeHtml(tgHourLabel(tgAutoDealState().endHour))}.
 אותו מוצר לא מתפרסם שוב תוך 30 יום. הכפתור הידני מפרסם מיד מבצע אחד —
-גם מחוץ לשעות וגם כשהפרסום האוטומטי כבוי.</p>
+גם מחוץ לשעות וגם כשהפרסום האוטומטי כבוי.
+כשעצירת השבת פעילה (ברירת המחדל), הפרסום האוטומטי נעצר מעצמו שעתיים
+לפני הדלקת נרות ביום שישי וחוזר 45 דקות אחרי שקיעת מוצאי שבת —
+גם אז הכפתור הידני ממשיך לעבוד.</p>
 </div>
 <div class="card">
 <h2 style="font-size:19px;margin-top:0">קישור ההזמנה הראשי שלי 🔗</h2>
@@ -5113,7 +5396,7 @@ async function handleCashback(req, res, url) {
     // מצב בוט הטלגרם (1.9.4) — לניהול בלבד. לעולם לא כולל את הטוקן.
     if (req.method === 'GET' && p === '/cashback/telegram-status') {
       if (!cbAdminOk(req, null, url)) return sendJson(res, 403, { error: 'קוד ניהול שגוי' });
-      return sendJson(res, 200, Object.assign(tgStatusJson(), { autoDeals: tgAutoDealStatusJson(), lastDealDiag: tgLastDealDiag(), firstProductKeys: tgFirstProductKeys() }));
+      return sendJson(res, 200, Object.assign(tgStatusJson(), { autoDeals: tgAutoDealStatusJson(), lastDealDiag: tgLastDealDiag(), firstProductKeys: tgFirstProductKeys(), groupJoins: tgGroupJoinsStatusJson() }));
     }
 
     if (req.method === 'GET' && p === '/cashback/admin') {
@@ -5287,7 +5570,7 @@ async function handleCashback(req, res, url) {
         return res.end(cbTgResultHtml(false, 'כתובת לא תקינה', '<p>כתובת השרת צריכה להתחיל ב־https. ה־webhook לא חובר.</p>'));
       }
       try {
-        await tgCall('setWebhook', { url: base + '/telegram/webhook', drop_pending_updates: false });
+        await tgCall('setWebhook', { url: base + '/telegram/webhook', drop_pending_updates: false, allowed_updates: TG_ALLOWED_UPDATES });
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
         return res.end(cbTgResultHtml(true, 'ה־webhook חובר ✓', '<p>הבוט יקבל מעכשיו את ההודעות שתשלח לו. הכתובת שנרשמה:</p><p dir="ltr">' + cbEscapeHtml(base + '/telegram/webhook') + '</p>'));
       } catch (e) {
@@ -5357,6 +5640,20 @@ async function handleCashback(req, res, url) {
       }
       return res.end(cbTgResultHtml(true, 'שעות הפעילות נשמרו ✓',
         '<p>מעכשיו הבוט יפרסם לבד מבצעים רק בין ' + cbEscapeHtml(tgHourLabel(a.startHour)) + ' ל־' + cbEscapeHtml(tgHourLabel(a.endHour)) + ' (שעון ישראל). כפתור הפרסום הידני עדיין מפרסם מיד, בכל שעה.</p>'));
+    }
+
+    // מבצעים אוטומטיים: עצירת שבת אוטומטית — הפעלה/כיבוי (1.11.1)
+    if (req.method === 'POST' && p === '/cashback/setup/autodeal-shabbat') {
+      const form = cbParseForm(await readRawBody(req, MAX_BODY_CASHBACK));
+      if (!cbAdminOk(req, { adminCode: form.adminCode }, url)) {
+        res.writeHead(403, { 'Content-Type': 'text/html; charset=utf-8' });
+        return res.end(cbSetupErrorHtml('קוד ניהול שגוי', 'הקוד שהוקלד לא נכון, וההגדרה לא השתנתה.'));
+      }
+      const on = String(form.enabled || '') === '1';
+      tgAutoDealSetShabbatPause(on);
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+      return res.end(cbTgResultHtml(true, on ? 'עצירת השבת הופעלה ✓' : 'עצירת השבת כובתה',
+        '<p>' + (on ? 'הפרסום האוטומטי ייעצר מעצמו בכל שבוע שעתיים לפני הדלקת נרות, ויחודש 45 דקות אחרי שקיעת מוצאי שבת. הפרסום הידני ממשיך לעבוד תמיד.' : 'הפרסום האוטומטי לא ייעצר בשבת. שעות הפעילות והמכסה היומית עדיין חלים כרגיל.') + '</p>'));
     }
 
     // מינימום משיכה ושער דולר מדף ההגדרות (1.10.5) — בלי קוד ובלי GitHub.
@@ -5628,7 +5925,7 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.10.7',
+      version: '1.11.1',
       services: [
         { name: 'statusone', version: '1.8.0', basePath: '/' },
         { name: 'barber-queue', version: '1.0.0', basePath: '/api' },
@@ -5687,15 +5984,20 @@ if (require.main === module) {
     // המוגדרות (ברירת מחדל 09:00–21:00, ניתנות לעריכה מדף ההגדרות)
     // והמכסה היומית לא נוצלה.
     const deals = tgStartAutoDeals();
-    console.log('מבצעים אוטומטיים לטלגרם: ' + (deals.enabled ? ('פעילים, עד ' + deals.dailyLimit + ' ביום, בין ' + tgHourLabel(deals.startHour) + ' ל־' + tgHourLabel(deals.endHour)) : 'כבויים מההגדרות') + ' (קבוצה: ' + (deals.groupKnown ? 'ידועה' : 'עדיין לא ידועה') + ')');
+    console.log('מבצעים אוטומטיים לטלגרם: ' + (deals.enabled ? ('פעילים, עד ' + deals.dailyLimit + ' ביום, בין ' + tgHourLabel(deals.startHour) + ' ל־' + tgHourLabel(deals.endHour)) : 'כבויים מההגדרות') + ' (קבוצה: ' + (deals.groupKnown ? 'ידועה' : 'עדיין לא ידועה') + ', עצירת שבת: ' + (deals.shabbatPause ? 'פעילה' : 'כבויה') + ')');
+    // רישום webhook מחדש (1.11.0): כדי שטלגרם יתחיל לשלוח עדכוני
+    // chat_member למעקב ההצטרפויות — לא חוסם את העלייה, כשל רק נרשם.
+    setTimeout(() => { tgEnsureWebhook().catch(() => {}); }, 5000);
   });
 }
 module.exports = { server, cashbackStore, handleCashback, cbImportCsv, cbParseCsv, cbBalances, cbMapColumns, cbNormCode, cbBonuses, cbReferralInfo, cbResolveReferrer, cbAddCredit, cbInviteSig, cbInviteCheck, cbMakeInviteLink, CB_INVITE_VALID_DAYS, aeCall, aeSign, aeSyncOrders, aeGenerateLink, aeFindSubCode, aeConfigured, cbAeStatusJson,
   aeStartAutoSync, aeStopAutoSync, aeAutoSyncTick, aeAutoSyncState, aeSyncIntervalHours, AE_FIRST_SYNC_DELAY_MS,
   tgCall, tgSend, tgSendPhoto, tgSendPhotoUpload, tgDownloadImage, tgLastDealDiag, tgReferralFooter, tgNotifyOwner, tgPostDeal, tgTrackedDealLink, tgDealText, tgDealCaption, tgTranslateTitleToHebrew, tgTitleTranslationBody, tgStatusJson, tgState, tgGroupId, tgOwnerId, tgTokenSet, handleTelegramWebhook,
   tgLinks, tgLinkedCode, tgLinkUser, tgUnlinkUser, tgPersonalShopLink, tgSendPersonalDeal,
+  tgGroupJoins, tgGroupJoinCount, tgMatchInviteCode, tgJoinAttribution, tgRecordGroupJoin, tgPersonalInviteLink, tgGroupJoinsStatusJson, tgEnsureWebhook, TG_ALLOWED_UPDATES,
   __setTitleTranslateTimeoutMs: (ms) => { const n = Number(ms); if (n > 0) tgTitleTranslateTimeoutMs = n; },
   aeFetchHotProducts, aeExtractProductArray, aeNormHotProduct, aeFindImageUrl, aeLooksLikeImageUrl, aeProductIdFromUrl, aeFetchProductInfo, tgAutoDealState, tgAutoDealStatusJson, tgPostOneAutoDeal, tgAutoDealTick, tgStartAutoDeals, tgStopAutoDeals, tgAutoDealSetEnabled, tgAutoDealSetLimit, tgAutoDealSetHours, tgHourLabel, TG_DEAL_TICK_MS, TG_DEAL_FIRST_DELAY_MS,
+  tgSunsetUtcMs, tgShabbatWindow, isShabbatPause, tgShabbatStatusJson, tgAutoDealSetShabbatPause, TG_SHABBAT_START_BEFORE_SUNSET_MIN, TG_SHABBAT_END_AFTER_SUNSET_MIN,
   __setAutoDealNow: (fn) => { tgDealNowFn = (typeof fn === 'function') ? fn : () => Date.now(); },
   __setTgTransport: (fn) => { tgTransport = fn; },
   __setImgTransport: (fn) => { imgTransport = fn; },

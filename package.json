@@ -9,5 +9,5 @@
   "scripts": {
     "start": "node server.js"
   },
-  "version": "1.10.7"
+  "version": "1.11.1"
 }

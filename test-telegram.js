@@ -89,7 +89,7 @@ function orderListResponse(orders) {
     const base = await listen(mod);
     try {
       let r = await get(base, '/health');
-      check('health 1.10.7 + telegramBot not-configured', r.json.version === '1.10.7' && r.json.telegramBot === 'not-configured' && r.json.services.some(s => s.name === 'telegramBot'), JSON.stringify(r.json.version) + '/' + r.json.telegramBot);
+      check('health 1.11.1 + telegramBot not-configured', r.json.version === '1.11.1' && r.json.telegramBot === 'not-configured' && r.json.services.some(s => s.name === 'telegramBot'), JSON.stringify(r.json.version) + '/' + r.json.telegramBot);
       r = await get(base, '/cashback/telegram-status');
       check('telegram-status בלי קוד ניהול → 403', r.status === 403);
       r = await get(base, '/cashback/telegram-status?admin=test-admin');
@@ -1177,6 +1177,220 @@ function orderListResponse(orders) {
       check('חלק יא: קישור מהבעלים — עדיין מפרסם בקבוצה (לא המרה אישית)', (g.length + gp.length) >= 1 && sendsTo(calls, '555').some(c => c.payload.text.includes('פורסם ✓')), JSON.stringify(calls.map(c => c.method + ':' + c.payload.chat_id)));
       check('חלק יא: פרסום הבעלים בלי af אישי של משתמש', !JSON.stringify(calls.filter(c => String(c.payload.chat_id) === '-100111222')).includes('af=CB-'), JSON.stringify(calls).slice(0, 300));
     } finally { await close(mod); }
+  }
+
+  // ---------- חלק יב: הזמנות אישיות לקבוצה ומעקב הצטרפויות (1.11.0) ----------
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-l-'));
+    const mod = freshServer(dir, { token: true, groupId: '-100111222', ownerId: '555' });
+    const calls = [];
+    mod.__setTgTransport(async (method, payload) => {
+      calls.push({ method, payload });
+      if (method === 'createChatInviteLink') {
+        return { invite_link: 'https://t.me/+Invite' + String(payload.name || '').replace(/[^A-Za-z0-9]/g, ''), name: payload.name, creator: { id: 424242, is_bot: true }, is_primary: false, creates_join_request: false };
+      }
+      return { message_id: 42 };
+    });
+    const base = await listen(mod);
+    try {
+      let r = await post(base, '/cashback/register', { name: 'מזמין ראשון', phone: '0503333333' });
+      const code1 = r.json.user.code;
+      r = await post(base, '/cashback/register', { name: 'מזמין שני', phone: '0504444444' });
+      const code2 = r.json.user.code;
+      check('חלק יב: נרשמו שני משתמשים', code1 === 'CB-1001' && code2 === 'CB-1002', code1 + '/' + code2);
+      const msg = (uid, text, id) => ({ update_id: id, message: { message_id: id, date: id, chat: { id: uid, type: 'private' }, from: { id: uid }, text } });
+      const INV1 = { invite_link: 'https://t.me/+InviteCB1001', name: 'CB-1001' };
+      const cmJoin = (uid, firstName, invite, id, oldStatus, newStatus) => ({
+        update_id: id,
+        chat_member: {
+          chat: { id: -100111222, type: 'supergroup', title: 'קבוצת מבצעים' },
+          from: { id: uid, first_name: firstName },
+          date: 1700000000 + id,
+          old_chat_member: { user: { id: uid, first_name: firstName }, status: oldStatus || 'left' },
+          new_chat_member: { user: { id: uid, first_name: firstName }, status: newStatus || 'member' },
+          ...(invite ? { invite_link: invite } : {})
+        }
+      });
+
+      // חיבור חשבון של 888 ל־CB-1001
+      await webhook(base, msg(888, 'CB-1001', 1));
+      check('חלק יב: החיבור נשמר', mod.tgLinkedCode('888') === 'CB-1001', JSON.stringify(mod.cashbackStore.data.telegramLinks));
+
+      // /invite ממשתמש לא מחובר — "חבר קודם", בלי יצירת קישור
+      calls.length = 0;
+      await webhook(base, msg(777, '/invite', 2));
+      check('חלק יב: /invite לא מחובר — "חבר קודם"', sendsTo(calls, '777').some(c => c.payload.text.includes('כדי לקבל קאשבק')), JSON.stringify(calls));
+      check('חלק יב: /invite לא מחובר — לא נוצר קישור', calls.filter(c => c.method === 'createChatInviteLink').length === 0, JSON.stringify(calls));
+
+      // /invite ממחובר — נוצר קישור אישי עם name=הקוד, נשמר, ומוחזר עם מונה 0
+      calls.length = 0;
+      await webhook(base, msg(888, '/invite', 3));
+      const inv = sendsTo(calls, '888');
+      const createCalls = calls.filter(c => c.method === 'createChatInviteLink');
+      check('חלק יב: /invite — createChatInviteLink לקבוצה עם name=CB-1001', createCalls.length === 1 && String(createCalls[0].payload.chat_id) === '-100111222' && createCalls[0].payload.name === 'CB-1001', JSON.stringify(calls));
+      check('חלק יב: /invite — התשובה עם הקישור ומונה 0', inv.length === 1 && inv[0].payload.text.includes('https://t.me/+InviteCB1001') && inv[0].payload.text.includes('הצטרפו דרכך: 0'), JSON.stringify(calls));
+      check('חלק יב: הקישור נשמר ב־store', !!(mod.cashbackStore.data.groupJoins && mod.cashbackStore.data.groupJoins.links['CB-1001'] && mod.cashbackStore.data.groupJoins.links['CB-1001'].link === 'https://t.me/+InviteCB1001'), JSON.stringify(mod.cashbackStore.data.groupJoins));
+
+      // /invite שוב — אותו קישור מהשמורים, בלי קריאת API נוספת
+      calls.length = 0;
+      await webhook(base, msg(888, '/invite', 4));
+      check('חלק יב: /invite חוזר — שימוש חוזר בקישור השמור', calls.filter(c => c.method === 'createChatInviteLink').length === 0 && sendsTo(calls, '888').some(c => c.payload.text.includes('https://t.me/+InviteCB1001')), JSON.stringify(calls));
+
+      // /myjoins לפני הצטרפויות
+      calls.length = 0;
+      await webhook(base, msg(888, '/myjoins', 5));
+      check('חלק יב: /myjoins — עוד לא הצטרף אף אחד', sendsTo(calls, '888').some(c => c.payload.text.includes('עוד לא הצטרף אף אחד')), JSON.stringify(calls));
+
+      // הצטרפות דרך הקישור האישי — נזקפת למזמין
+      await webhook(base, cmJoin(999, 'מצטרף ראשון', INV1, 6));
+      check('חלק יב: הצטרפות דרך הקישור — נרשמה ל־CB-1001', mod.tgGroupJoinCount('CB-1001') === 1 && mod.cashbackStore.data.groupJoins.joins[0].userId === '999' && mod.cashbackStore.data.groupJoins.joins[0].firstName === 'מצטרף ראשון', JSON.stringify(mod.cashbackStore.data.groupJoins));
+
+      // אותו מצטרף יוצא וחוזר דרך אותו קישור — לא נספר שוב
+      await webhook(base, cmJoin(999, 'מצטרף ראשון', INV1, 7, 'member', 'left'));
+      await webhook(base, cmJoin(999, 'מצטרף ראשון', INV1, 8));
+      check('חלק יב: יציאה וחזרה — לא נספר פעמיים', mod.tgGroupJoinCount('CB-1001') === 1, JSON.stringify(mod.cashbackStore.data.groupJoins.joins));
+
+      // הצטרפות בלי קישור הזמנה, ועם קישור של משתמש בלי קישור שמור — לא נספרות
+      await webhook(base, cmJoin(1000, 'בלי קישור', null, 9));
+      await webhook(base, cmJoin(1001, 'קישור זר', { invite_link: 'https://t.me/+InviteCB1002', name: 'CB-1002' }, 10));
+      check('חלק יב: בלי קישור / קישור לא שמור — לא נספר', mod.tgGroupJoinCount('CB-1001') === 1 && mod.tgGroupJoinCount('CB-1002') === 0, JSON.stringify(mod.cashbackStore.data.groupJoins.joins));
+
+      // התאמה לפי כתובת הקישור בלבד (בלי שם) — נספרת
+      await webhook(base, cmJoin(1002, 'לפי כתובת', { invite_link: 'https://t.me/+InviteCB1001' }, 11));
+      check('חלק יב: התאמה לפי כתובת הקישור — נספר', mod.tgGroupJoinCount('CB-1001') === 2, JSON.stringify(mod.cashbackStore.data.groupJoins.joins));
+
+      // קידום למנהל (לא הצטרפות) דרך הקישור — לא נספר
+      await webhook(base, cmJoin(1003, 'מקודם', INV1, 12, 'member', 'administrator'));
+      check('חלק יב: קידום למנהל — לא נספר', mod.tgGroupJoinCount('CB-1001') === 2, JSON.stringify(mod.cashbackStore.data.groupJoins.joins));
+
+      // /myjoins אחרי ההצטרפויות
+      calls.length = 0;
+      await webhook(base, msg(888, '/myjoins', 13));
+      check('חלק יב: /myjoins — מציג 2', sendsTo(calls, '888').some(c => c.payload.text.includes('הצטרפו לקבוצה דרך הקישור האישי שלך: 2')), JSON.stringify(calls));
+
+      // בדיקות יחידה לפונקציות הטהורות
+      const links = mod.cashbackStore.data.groupJoins.links;
+      check('חלק יב: tgJoinAttribution — בוט לא נספר', mod.tgJoinAttribution({ chat: { type: 'supergroup' }, old_chat_member: { status: 'left' }, new_chat_member: { status: 'member', user: { id: 5, is_bot: true } }, invite_link: INV1 }, links) === null);
+      check('חלק יב: tgMatchInviteCode — שם מתחזה עם כתובת אחרת לא מזכה', mod.tgMatchInviteCode({ invite_link: 'https://t.me/+OtherLink', name: 'CB-1001' }, links) === '');
+      check('חלק יב: TG_ALLOWED_UPDATES כולל chat_member', Array.isArray(mod.TG_ALLOWED_UPDATES) && mod.TG_ALLOWED_UPDATES.includes('chat_member') && mod.TG_ALLOWED_UPDATES.includes('message'), JSON.stringify(mod.TG_ALLOWED_UPDATES));
+
+      // telegram-status — סיכום הצטרפויות לניהול בלבד
+      r = await get(base, '/cashback/telegram-status', ADMIN);
+      check('חלק יב: telegram-status — groupJoins עם סך ופירוט', !!r.json.groupJoins && r.json.groupJoins.totalGroupJoins === 2 && r.json.groupJoins.groupJoinsByInviter['CB-1001'] === 2, JSON.stringify(r.json.groupJoins));
+      r = await get(base, '/cashback/telegram-status');
+      check('חלק יב: telegram-status בלי קוד ניהול — 403', r.status === 403, String(r.status));
+    } finally { await close(mod); }
+  }
+
+  // ---------- חלק יג: עצירת שבת אוטומטית למבצעים האוטומטיים (1.11.1) ----------
+  {
+    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'tg-test-m-'));
+    const mod = freshServer(dir, { token: true, groupId: '-100222333', ownerId: '555', aeKeys: true });
+    const calls = [];
+    mod.__setTgTransport(fakeTg(calls));
+    const PRODUCTS = [
+      { product_id: 100500111, product_title: 'אוזניות בלוטות אלחוטיות', product_detail_url: 'https://www.aliexpress.com/item/100500111.html', target_sale_price: '15.99', target_sale_price_currency: 'USD' },
+      { product_id: 100500222, product_title: 'מטען מהיר USB-C 65W', product_detail_url: 'https://www.aliexpress.com/item/100500222.html', target_sale_price: '9.49', target_sale_price_currency: 'USD' },
+      { product_id: 100500333, product_title: 'שעון חכם ספורט', product_detail_url: 'https://www.aliexpress.com/item/100500333.html', target_sale_price: '21.30', target_sale_price_currency: 'USD' }
+    ];
+    mod.__setAeTransport(async (url, bodyStr) => {
+      const params = Object.fromEntries(new URLSearchParams(bodyStr));
+      if (params.method === 'aliexpress.affiliate.product.query') {
+        return JSON.stringify({ aliexpress_affiliate_product_query_response: { resp_result: { resp_code: 200, resp_msg: 'success', result: { current_page_no: 1, current_record_count: PRODUCTS.length, total_record_count: PRODUCTS.length, products: { product: PRODUCTS } } } } });
+      }
+      if (params.method === 'aliexpress.affiliate.link.generate') {
+        const src = String(params.urls || '');
+        const id = (src.match(/(\d{6,})/) || [])[1] || 'x';
+        return JSON.stringify({ aliexpress_affiliate_link_generate_response: { resp_result: { resp_code: 200, result: { promotion_links: { promotion_link: [{ promotion_link: 'https://s.click.aliexpress.com/e/_deal' + id, source_value: src }] } } } } });
+      }
+      return orderListResponse([]);
+    });
+    // שעון מוזרק: שישי 1.1.2027, 12:00 שעון ישראל
+    let clockTs = Date.UTC(2027, 0, 1, 10, 0, 0);
+    mod.__setAutoDealNow(() => clockTs);
+    const base = await listen(mod);
+    try {
+      // ברירת מחדל: עצירת השבת פעילה
+      check('חלק יג: ברירת מחדל — shabbatPause=true', mod.tgAutoDealState().shabbatPause === true);
+
+      // חישוב השקיעה מול ערכים ידועים מלוחות (בני ברק): 1.1.2027 → 16:47
+      // (הלוחות אומרים 16:46), 21.6.2026 → 19:49, 21.12.2026 → 16:40
+      check('חלק יג: שקיעה 1.1.2027 ≈ 16:47 (±3 דק׳)', Math.abs(mod.tgSunsetUtcMs(2027, 1, 1) - Date.UTC(2027, 0, 1, 14, 47)) <= 3 * 60000, new Date(mod.tgSunsetUtcMs(2027, 1, 1)).toISOString());
+      check('חלק יג: שקיעה 21.6.2026 ≈ 19:49 שעון קיץ (±3 דק׳)', Math.abs(mod.tgSunsetUtcMs(2026, 6, 21) - Date.UTC(2026, 5, 21, 16, 49)) <= 3 * 60000, new Date(mod.tgSunsetUtcMs(2026, 6, 21)).toISOString());
+      check('חלק יג: שקיעה 21.12.2026 ≈ 16:40 (±3 דק׳)', Math.abs(mod.tgSunsetUtcMs(2026, 12, 21) - Date.UTC(2026, 11, 21, 14, 40)) <= 3 * 60000, new Date(mod.tgSunsetUtcMs(2026, 12, 21)).toISOString());
+
+      // מבנה החלון לשבת של 1–2.1.2027: מתחיל שקיעת־שישי − 150 דקות
+      // (שעתיים לפני הדלקת נרות), נגמר שקיעת־שבת + 45 דקות
+      const w = mod.tgShabbatWindow(Date.UTC(2027, 0, 1, 10, 0, 0));
+      check('חלק יג: תחילת החלון = שקיעת שישי − 150 דקות', w.start === w.fridaySunset - mod.TG_SHABBAT_START_BEFORE_SUNSET_MIN * 60000 && mod.TG_SHABBAT_START_BEFORE_SUNSET_MIN === 150, JSON.stringify(w));
+      check('חלק יג: סוף החלון = שקיעת שבת + 45 דקות', w.end === w.saturdaySunset + mod.TG_SHABBAT_END_AFTER_SUNSET_MIN * 60000 && mod.TG_SHABBAT_END_AFTER_SUNSET_MIN === 45, JSON.stringify(w));
+      check('חלק יג: תחילת ההפסקה בשישי ≈ 14:17 (±3 דק׳)', Math.abs(w.start - Date.UTC(2027, 0, 1, 12, 17)) <= 3 * 60000, new Date(w.start).toISOString());
+      check('חלק יג: סוף ההפסקה בשבת ≈ 17:32 (±3 דק׳)', Math.abs(w.end - Date.UTC(2027, 0, 2, 15, 32)) <= 3 * 60000, new Date(w.end).toISOString());
+      const wSat = mod.tgShabbatWindow(Date.UTC(2027, 0, 2, 10, 0, 0));
+      check('חלק יג: אותו חלון מחושב גם מצד שבת', wSat.start === w.start && wSat.end === w.end, JSON.stringify(wSat));
+
+      // גבולות isShabbatPause (יחידה, בלי שעון המערכת)
+      check('חלק יג: דקה לפני התחילה — לא בהפסקה', mod.isShabbatPause(w.start - 60000) === false);
+      check('חלק יג: בדיוק בתחילה — בהפסקה', mod.isShabbatPause(w.start) === true);
+      check('חלק יג: דקה לפני הסוף — בהפסקה', mod.isShabbatPause(w.end - 60000) === true);
+      check('חלק יג: בדיוק בסוף — לא בהפסקה', mod.isShabbatPause(w.end) === false);
+      check('חלק יג: זמן הדלקת נרות (שישי 16:26) — בתוך ההפסקה', mod.isShabbatPause(Date.UTC(2027, 0, 1, 14, 26)) === true);
+      check('חלק יג: רביעי בצהריים — לא בהפסקה', mod.isShabbatPause(Date.UTC(2026, 11, 30, 10, 0)) === false);
+
+      // התנהגות הטיק סביב החלון (שעון מוזרק)
+      clockTs = Date.UTC(2027, 0, 1, 12, 10, 0); // שישי 14:10 — רגע לפני תחילת ההפסקה
+      calls.length = 0;
+      let r = await mod.tgAutoDealTick();
+      check('חלק יג: שישי 14:10 (לפני ההפסקה) — הטיק מפרסם', !!r && r.posted === 1 && sendsTo(calls, '-100222333').length === 1, JSON.stringify(r));
+      clockTs = Date.UTC(2027, 0, 1, 12, 20, 0); // שישי 14:20 — בתוך ההפסקה
+      calls.length = 0;
+      r = await mod.tgAutoDealTick();
+      check('חלק יג: שישי 14:20 (בתוך ההפסקה) — הטיק מדולג shabbat', !!r && r.skipped === 'shabbat' && sendsTo(calls, '-100222333').length === 0, JSON.stringify(r));
+      clockTs = Date.UTC(2027, 0, 2, 10, 0, 0); // שבת 12:00
+      r = await mod.tgAutoDealTick();
+      check('חלק יג: שבת בצהריים — הטיק מדולג shabbat', !!r && r.skipped === 'shabbat', JSON.stringify(r));
+      // פרסום ידני בשבת — לא נחסם
+      calls.length = 0;
+      const rm = await mod.tgPostOneAutoDeal({ manual: true });
+      check('חלק יג: ידני בשבת — מפרסם בכל זאת', !!rm && rm.posted === 1 && sendsTo(calls, '-100222333').length === 1, JSON.stringify(rm));
+      clockTs = Date.UTC(2027, 0, 2, 15, 30, 0); // שבת 17:30 — רגע לפני סוף ההפסקה
+      r = await mod.tgAutoDealTick();
+      check('חלק יג: שבת 17:30 (לפני הסוף) — עדיין מדולג', !!r && r.skipped === 'shabbat', JSON.stringify(r));
+      clockTs = Date.UTC(2027, 0, 2, 15, 40, 0); // שבת 17:40 — אחרי סוף ההפסקה
+      calls.length = 0;
+      r = await mod.tgAutoDealTick();
+      check('חלק יג: שבת 17:40 (אחרי הסוף) — הטיק מפרסם שוב', !!r && r.posted === 1 && sendsTo(calls, '-100222333').length === 1, JSON.stringify(r));
+
+      // telegram-status: הדגל + חלון + active לפי אותו helper
+      clockTs = Date.UTC(2027, 0, 2, 10, 0, 0); // שבת 12:00
+      r = await get(base, '/cashback/telegram-status?admin=test-admin');
+      check('חלק יג: telegram-status — shabbatPause=true ו־active=true בשבת', !!r.json.autoDeals && r.json.autoDeals.shabbatPause === true && !!r.json.autoDeals.shabbat && r.json.autoDeals.shabbat.active === true && r.json.autoDeals.shabbat.start === w.start && r.json.autoDeals.shabbat.end === w.end, JSON.stringify(r.json.autoDeals && r.json.autoDeals.shabbat));
+      clockTs = Date.UTC(2026, 11, 30, 10, 0, 0); // רביעי 12:00
+      r = await get(base, '/cashback/telegram-status?admin=test-admin');
+      check('חלק יג: telegram-status — active=false באמצע השבוע', !!r.json.autoDeals && !!r.json.autoDeals.shabbat && r.json.autoDeals.shabbat.active === false, JSON.stringify(r.json.autoDeals && r.json.autoDeals.shabbat));
+
+      // דף ההגדרות: כרטיס עם סטטוס עצירת שבת + טופס, והערת "עכשיו בהפסקה"
+      clockTs = Date.UTC(2027, 0, 2, 10, 0, 0); // שבת 12:00
+      const page = await getText(base, '/cashback/setup');
+      check('חלק יג: דף setup — סטטוס עצירת שבת וטופס ההפעלה', page.text.includes('עצירת שבת:') && page.text.includes('פעילה') && page.text.includes('/cashback/setup/autodeal-shabbat'), page.text.slice(page.text.indexOf('מבצעים אוטומטיים'), page.text.indexOf('מבצעים אוטומטיים') + 800));
+      check('חלק יג: דף setup — הערת "עכשיו בתוך עצירת השבת" בשבת', page.text.includes('עכשיו בתוך עצירת השבת'));
+
+      // כיבוי מהטופס: המצב נשמר, isShabbatPause כבוי, והטיק מפרסם גם בשעות ההפסקה
+      const offPage = await postForm(base, '/cashback/setup/autodeal-shabbat', { adminCode: 'test-admin', enabled: '0' });
+      check('חלק יג: טופס כיבוי — דף אישור והמצב כבוי', offPage.status === 200 && offPage.text.includes('עצירת השבת כובתה') && mod.tgAutoDealState().shabbatPause === false, offPage.text.slice(0, 160));
+      check('חלק יג: כבוי — isShabbatPause מחזיר false גם בשבת', mod.isShabbatPause(Date.UTC(2027, 0, 2, 10, 0, 0)) === false);
+      mod.cashbackStore.data.autoDeals.posted = [];
+      mod.cashbackStore.data.autoDeals.dayCount = 0;
+      clockTs = Date.UTC(2027, 0, 8, 13, 0, 0); // שישי הבא, 15:00 — בתוך חלון ההפסקה אילו הייתה פעילה
+      calls.length = 0;
+      r = await mod.tgAutoDealTick();
+      check('חלק יג: כבוי — טיק בשישי אחר הצהריים מפרסם', !!r && r.posted === 1 && sendsTo(calls, '-100222333').length === 1, JSON.stringify(r));
+      const badPage = await postForm(base, '/cashback/setup/autodeal-shabbat', { adminCode: 'wrong', enabled: '1' });
+      check('חלק יג: טופס עם קוד שגוי → 403 והמצב לא השתנה', badPage.status === 403 && mod.tgAutoDealState().shabbatPause === false);
+      const onPage = await postForm(base, '/cashback/setup/autodeal-shabbat', { adminCode: 'test-admin', enabled: '1' });
+      check('חלק יג: טופס הפעלה — המצב חזר לפעיל', onPage.status === 200 && onPage.text.includes('עצירת השבת הופעלה') && mod.tgAutoDealState().shabbatPause === true && mod.isShabbatPause(Date.UTC(2027, 0, 2, 10, 0, 0)) === true, onPage.text.slice(0, 160));
+      check('חלק יג: setter ישיר — כיבוי והפעלה', mod.tgAutoDealSetShabbatPause(false).shabbatPause === false && mod.tgAutoDealSetShabbatPause(true).shabbatPause === true);
+    } finally { await close(mod); mod.__setAutoDealNow(null); }
   }
 
   console.log('\nתוצאה: ' + pass + ' עברו, ' + fail + ' נכשלו');
