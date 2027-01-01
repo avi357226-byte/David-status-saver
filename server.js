@@ -19,7 +19,73 @@ const dns = require('dns').promises;
 const net = require('net');
 
 const PORT = parseInt(process.env.PORT || '8080', 10);
-const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
+// ---------- תיקיית הנתונים: דיסק קבוע + הגירה חד־פעמית (חדש ב־1.11.3) ----------
+// ב־Render הדיסק הקבוע מחובר ל־/var/data, אבל ה־Dockerfile הישן קבע
+// DATA_DIR=/data — תיקייה זמנית של המכל, שנמחקת בכל פריסה. כך קרה
+// שמשתמשי הקאשבק, קישור השותפים וחיבורי הבוט לטלגרם "נעלמו" אחרי כל
+// עדכון, למרות שהשמירה עצמה עבדה (הנתונים חיו עד הפריסה הבאה).
+// הכלל מעכשיו: בשרת חי (Render), אם הדיסק הקבוע קיים ב־/var/data
+// ו־DATA_DIR לא מצביע לתוכו — משתמשים בדיסק. בפיתוח מקומי אין שינוי:
+// DATA_DIR ממשתנה הסביבה, או תיקיית data ליד server.js, כמו תמיד.
+// ובנוסף, הגירה חד־פעמית בעלייה: אם בתיקיית היעד חסר קובץ נתונים
+// ובאחת התיקיות הישנות הוא קיים — מעתיקים אותו, כדי שנתונים ששרדו
+// במכל הנוכחי לא יאבדו במעבר לדיסק.
+const PERSISTENT_DISK_DIR = '/var/data';
+function resolveDataDir() {
+  const envDir = process.env.DATA_DIR || '';
+  const onServer = !!process.env.RENDER || process.env.NODE_ENV === 'production';
+  if (onServer && fs.existsSync(PERSISTENT_DISK_DIR) && envDir !== PERSISTENT_DISK_DIR && !envDir.startsWith(PERSISTENT_DISK_DIR + '/')) {
+    if (envDir) console.log('[data] DATA_DIR=' + envDir + ' אינו על הדיסק הקבוע — עוברים ל־' + PERSISTENT_DISK_DIR);
+    return PERSISTENT_DISK_DIR;
+  }
+  return envDir || path.join(__dirname, 'data');
+}
+const DATA_DIR = resolveDataDir();
+function legacyDataDirs() {
+  const out = [];
+  const candidates = [process.env.DATA_DIR || '', '/data', path.join(__dirname, 'data'), path.join(process.cwd(), 'data')];
+  for (const c of candidates) {
+    if (c && path.resolve(c) !== path.resolve(DATA_DIR) && !out.includes(c)) out.push(c);
+  }
+  return out;
+}
+function migrateLegacyData() {
+  const services = ['status', 'barber', 'family', 'links', 'attendance', 'agent', 'shawarma', 'recipes', 'gabai', 'guard', 'cashback'];
+  for (const legacy of legacyDataDirs()) {
+    for (const svc of services) {
+      const files = svc === 'cashback' ? ['data.json', 'telegram.json'] : ['data.json'];
+      for (const f of files) {
+        const src = path.join(legacy, svc, f);
+        const dst = path.join(DATA_DIR, svc, f);
+        try {
+          if (!fs.existsSync(dst) && fs.existsSync(src)) {
+            fs.mkdirSync(path.dirname(dst), { recursive: true });
+            fs.copyFileSync(src, dst);
+            console.log('[data] הועתק ' + src + ' → ' + dst);
+          }
+        } catch (e) { console.error('[data] הגירת ' + src + ' נכשלה:', e.message); }
+      }
+      if (svc === 'status') {
+        for (const sub of ['images', 'videos']) {
+          const srcDir = path.join(legacy, 'status', sub);
+          const dstDir = path.join(DATA_DIR, 'status', sub);
+          try {
+            if (fs.existsSync(srcDir) && (!fs.existsSync(dstDir) || fs.readdirSync(dstDir).length === 0)) {
+              fs.mkdirSync(dstDir, { recursive: true });
+              for (const name of fs.readdirSync(srcDir)) {
+                const s2 = path.join(srcDir, name);
+                const d2 = path.join(dstDir, name);
+                if (fs.statSync(s2).isFile() && !fs.existsSync(d2)) fs.copyFileSync(s2, d2);
+              }
+            }
+          } catch (e) { console.error('[data] הגירת מדיה של status נכשלה:', e.message); }
+        }
+      }
+    }
+  }
+}
+migrateLegacyData();
+console.log('[data] DATA_DIR = ' + DATA_DIR);
 const SECRET = process.env.TOKEN_SECRET || '';
 const SMS_PROVIDER = (process.env.SMS_PROVIDER || 'dev').toLowerCase(); // dev | twilio | webhook
 const OWNER_PHONE_RAW = process.env.OWNER_PHONE || ''; // מספר בעל האפליקציה (StatusOne) — רק בשרת, לא באפליקציה
@@ -6010,7 +6076,8 @@ const server = http.createServer(async (req, res) => {
     return sendJson(res, 200, {
       ok: true,
       app: 'combined',
-      version: '1.11.2',
+      version: '1.11.3',
+      dataDir: DATA_DIR,
       services: [
         { name: 'statusone', version: '1.8.0', basePath: '/' },
         { name: 'barber-queue', version: '1.0.0', basePath: '/api' },
